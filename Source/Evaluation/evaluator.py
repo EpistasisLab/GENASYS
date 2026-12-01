@@ -44,6 +44,7 @@ from ..Reporting.team_logs import (TEAM_EVALUATIONS_CSV, append_team_evaluation,
                                    write_feature_details, write_run_history,
                                    write_team_roster, write_worker_transcripts)
 from ..Team_Builder.graph import GraphBuilder
+from ..Team_Builder.tool_call_feedback import malformed_count
 from ..Team_Builder.topology import SUPERVISOR
 from ..Team_Builder.team import Team
 from ..Models.model_config import ModelConfig
@@ -130,7 +131,9 @@ class Evaluator:
                             score=score, cost=cost,
                             eval_seconds=time.perf_counter() - started,
                             traceback=run.traceback, columns=columns,
-                            fold_columns=fold_columns)
+                            fold_columns=fold_columns,
+                            malformed_tool_calls=malformed_count(run.all_messages(),
+                                                                 run.error_type))
 
         self._write_logs(out_dir, run, result)
         write_worker_transcripts(out_dir, run, workers, header)

@@ -23,6 +23,7 @@ from typeguard import typechecked
 
 from ..Agents.state import pending_entries
 from ..Team_Builder.call_budget import ModelCallLimit
+from ..Team_Builder.tool_call_feedback import MalformedToolCalls
 from .run_graph import GraphRun, TeamTimeLimit
 
 # What LangGraph's prebuilt ReAct agent (which runs the Supervisor) says instead of
@@ -42,7 +43,7 @@ class RunStatus(str, Enum):
     FINALIZED = "finalized"   # return_final_feature_set ran
     TRUNCATED = "truncated"   # ran out of model calls, steps (recursion limit or step budget) or time
     STOPPED = "stopped"       # ended without finalizing, e.g. a turn with only text
-    ERROR = "error"           # the graph raised; traceback in run_history.log
+    ERROR = "error"           # the graph raised (incl. MalformedToolCalls); traceback in run_history.log
     PROVIDER = "provider"     # the model provider failed; retried by the evaluator
 
 
@@ -116,6 +117,8 @@ def run_status(run: GraphRun) -> Tuple[RunStatus, str]:
     if run.error_type == TeamTimeLimit.__name__:
         return RunStatus.TRUNCATED, (f"{run.error} before return_final_feature_set; "
                                      f"raise team_time_limit_s")
+    if run.error_type == MalformedToolCalls.__name__:
+        return RunStatus.ERROR, f"{run.error}; feedback did not fix the tool call"
     if run.error is not None:
         return RunStatus.ERROR, f"the graph raised {run.error}"
 

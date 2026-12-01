@@ -41,6 +41,7 @@ from ..Knowledge.knowledge_graph import KGContractError
 from ..Knowledge.retriever import RetrieverContractError
 from ..Knowledge.semantic_matcher import MatcherContractError
 from ..Team_Builder.handoff import handoff_message, handoff_task
+from ..Team_Builder.tool_call_feedback import MalformedToolCalls
 from ..Team_Builder.topology import SUPERVISOR
 
 # HTTP statuses that are the provider's problem or a run-wide configuration problem:
@@ -151,8 +152,13 @@ def is_infrastructure_error(exc: BaseException) -> bool:
     (``_INFRA_STATUS_CODES``); one without is decided by its class name
     (``_INFRA_ERROR_NAMES``). The exception's direct ``__cause__`` and ``__context__``
     are checked too, since client libraries often wrap the transport error. A message in
-    ``_TEAM_ERROR_MESSAGES`` anywhere in that chain overrides every status.
+    ``_TEAM_ERROR_MESSAGES`` anywhere in that chain overrides every status, and
+    ``MalformedToolCalls`` (an agent that kept sending unparseable tool calls) is
+    always the team's.
     """
+    if isinstance(exc, MalformedToolCalls):
+        # Its cause is the last parse error, which Ollama sends with a 5xx status.
+        return False
     chain = [e for e in (exc, exc.__cause__, exc.__context__) if e is not None]
     if any(text in str(e) for e in chain for text in _TEAM_ERROR_MESSAGES):
         return False

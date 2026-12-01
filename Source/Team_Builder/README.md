@@ -7,6 +7,7 @@ What a team is, which teams are allowed, and how one becomes a runnable graph.
 | `team.py` | `Team`: roster (role → `BluePrint`), lineage, evaluations, `median_evaluation`. |
 | `topology.py` | `SUPERVISOR`, `TopologyRules` (allowed teams), `build_topology_rules`. |
 | `graph.py` | `TeamGraphBuilder`, `TeamGraph`, and the `GraphBuilder` / `ModelBuilder` types. |
+| `tool_call_feedback.py` | Malformed tool calls, the same on every provider: the parser's error goes back to the agent, which tries again for one model call (`ToolCallFeedback` for workers, `bind_with_feedback` for the Supervisor and single agent); `MalformedToolCalls` after 3 in a row. |
 
 ## Used by
 

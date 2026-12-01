@@ -37,6 +37,7 @@ from ..Evaluation.run_graph import GraphRun, Handoff
 from ..Evaluation.scoring import FOLD_METRICS
 from ..Optimizer.objectives import PERFORMANCE_LABEL
 from ..Team_Builder.team import Team
+from ..Team_Builder.tool_call_feedback import recovered_malformed_calls
 
 TEAM_RESULTS_DIR = "Team_Results"
 TEAM_EVALUATIONS_CSV = "team_evaluations.csv"
@@ -51,7 +52,8 @@ _METRIC_COLUMNS = (*FOLD_METRICS, "roc_auc_std", "pr_auc_std", "n_folds", "n_row
 _COUNT_METRICS = ("n_folds", "n_rows")
 
 TEAM_EVALUATION_COLUMNS = (
-    "generation", "team_id", "eval_index", "attempts", "status", "performance",
+    "generation", "team_id", "eval_index", "attempts", "malformed_tool_calls", "status",
+    "performance",
     *_METRIC_COLUMNS,
     "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
     "token_count", "cost_usd",
@@ -197,6 +199,10 @@ def write_run_history(path: str, run: GraphRun, result: EvalResult) -> None:
     summary += [f"  attempt {k} lost to the provider: {error}"
                 for k, error in enumerate(r.provider_failures, start=1)]
     summary += _outcome_lines(r.outcome)
+    recovered = recovered_malformed_calls(run.all_messages())
+    summary.append(f"malformed tool calls: {r.malformed_tool_calls} "
+                   f"({len(recovered)} fixed after feedback)")
+    summary += [f"  {agent}: {error}" for agent, error in recovered]
     summary.append(f"performance ({PERFORMANCE_LABEL}, mean over CV folds of the dev split): "
                    + (_performance(r) if r.score is not None else "0 (not scored)"))
     summary += [f"eval_seconds: {r.eval_seconds:.2f}",
@@ -265,7 +271,8 @@ def append_team_evaluation(csv_path: str, result: EvalResult) -> None:
     metrics = r.score.metrics if r.score is not None else {}
     usage = r.cost.usage
     names = [f.feature_name for f in r.outcome.features]
-    row = [r.generation, r.team_id, r.eval_index, r.attempts, r.outcome.status.value,
+    row = [r.generation, r.team_id, r.eval_index, r.attempts, r.malformed_tool_calls,
+           r.outcome.status.value,
            f"{r.performance:.6f}",
            *[_metric(metrics, key) for key in _METRIC_COLUMNS],
            usage.input_tokens, usage.output_tokens, usage.cached_input_tokens,

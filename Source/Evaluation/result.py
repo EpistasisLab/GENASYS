@@ -116,6 +116,8 @@ class EvalResult:
     traceback: Optional[str]
     columns: List[FeatureColumn]
     fold_columns: List[List[FeatureColumn]]
+    # Tool calls the provider could not parse, recovered or not (tool_call_feedback.py).
+    malformed_tool_calls: int = 0
 
     def __post_init__(self) -> None:
         assert self.attempts == len(self.provider_failures) + 1, \

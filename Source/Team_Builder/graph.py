@@ -21,6 +21,9 @@ The team's roster decides the shape:
 
 Every agent is named by its role, which stamps its messages for pricing.
 
+Every agent gets the same feedback on a tool call its provider could not parse, and
+tries again at the cost of one model call (``tool_call_feedback.py``).
+
 A built team is a ``TeamGraph``; the Evaluator takes any ``GraphBuilder`` (this one, or a
 scripted one in tests).
 """
@@ -48,6 +51,7 @@ from ..Knowledge.knowledge_graph import kg_schema_summary
 from ..Models.model_config import ModelConfig
 from .call_budget import ModelCallBudget, WorkerBudget, budget_hook
 from .handoff import HandoffInput, create_task_handoff_tool
+from .tool_call_feedback import ToolCallFeedback, bind_with_feedback
 from .team import Team
 from .topology import SUPERVISOR
 
@@ -146,7 +150,8 @@ class TeamGraphBuilder:
                          + self._render(w, everyone, "user"),
                          state_schema=WorkerState,
                          middleware=[HandoffInput(w.role_name),
-                                     WorkerBudget(budget, w.role_name)])
+                                     WorkerBudget(budget, w.role_name),
+                                     ToolCallFeedback(budget, w.role_name)])
             for w in workers]
 
         handoffs = [create_task_handoff_tool(agent_name=w.role_name, name=w.call_tool_name,
@@ -155,9 +160,13 @@ class TeamGraphBuilder:
         clash = sorted({t.name for t in hub_tools} & {h.name for h in handoffs})
         assert not clash, f"handoff tools {clash} clash with the Supervisor's own tools"
 
+        # Bound here, not by create_supervisor, so malformed tool calls get feedback.
+        supervisor_tools = [*hub_tools, *handoffs]
         app = create_supervisor(agents=compiled_workers,
-                                model=self.build_model(roster[SUPERVISOR]),
-                                tools=[*hub_tools, *handoffs],
+                                model=bind_with_feedback(
+                                    self.build_model(roster[SUPERVISOR]),
+                                    supervisor_tools, budget, SUPERVISOR),
+                                tools=supervisor_tools,
                                 prompt=self._render(hub, everyone, "system"),
                                 state_schema=TeamState,
                                 pre_model_hook=budget_hook(budget, SUPERVISOR),
