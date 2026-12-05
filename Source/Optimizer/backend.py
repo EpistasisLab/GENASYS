@@ -36,11 +36,12 @@ class RayBackend:
             return None
         return done[0], ray.get(done[0])
 
-    def cancel(self, handles: List[Any]) -> None:
+    def cancel(self, handles: List[Any], force: bool = False) -> None:
         """Stop the attempts still running. A queued attempt never starts; a running one is
-        interrupted."""
+        interrupted, or with ``force`` its worker process is killed, for an attempt stuck
+        where an interrupt does not reach."""
         for handle in handles:
-            ray.cancel(handle)
+            ray.cancel(handle, force=force)
 
 
 class InlineBackend:
@@ -63,6 +64,6 @@ class InlineBackend:
         assert self._finished, "wait() with no attempt in flight"
         return self._finished.popleft()
 
-    def cancel(self, handles: List[Any]) -> None:
+    def cancel(self, handles: List[Any], force: bool = False) -> None:
         """Nothing to stop: every attempt has already run."""
         return

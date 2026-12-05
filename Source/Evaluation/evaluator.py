@@ -8,6 +8,7 @@ One evaluation of a team is:
    provider stopped (``RunStatus.PROVIDER``) says nothing about the team, so it is run
    again after ``team_retry_delay_secs``, up to ``team_retry_attempts`` more times. Each
    lost attempt keeps its own ``Provider_Failures/Attempt_{k}/run_history.log``.
+   ``team_time_limit_s`` caps the whole evaluation, retries and their delays included.
 3. The last attempt is scored only if it FINALIZED with at least one feature: XGBoost is
    cross-validated on the committed features, encoded from the dev split. Anything
    else scores 0.
@@ -53,11 +54,35 @@ from .outcome import RunOutcome, RunStatus, describe_outcome
 from .result import EvalResult, FeatureColumn, feature_columns
 from .run_graph import GraphRun, invoke_graph
 from .scoring import CVScore, cross_validate
-from .usage import aggregate_usage, price_usage
+from .usage import RunCost, TokenUsage, aggregate_usage, price_usage
 
 
 class ProviderAbort(RuntimeError):
     """Too many evaluations in a row were lost to the model provider."""
+
+
+@typechecked
+def stuck_result(run_dir: str, team: Team, team_id: int, eval_index: int,
+                 seconds: float) -> EvalResult:
+    """The result of an evaluation the driver stopped because it was still running well
+    past ``team_time_limit_s`` (``Optimizer/evolver.py``): truncated and unscored, with
+    no token counts, since the evaluation never reported them. Its ``run_history.log``
+    says only that; the evaluation's own logs were never written."""
+    detail = (f"stopped by the driver after {seconds:.0f} s, still running past "
+              f"team_time_limit_s")
+    out_dir = eval_dir(run_dir, team_id, eval_index)
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, "run_history.log"), "w") as f:
+        f.write(detail + "\n")
+    outcome = RunOutcome(status=RunStatus.TRUNCATED, detail=detail, features=[],
+                         decisions=[], n_accepted=0, n_rejected=0, n_pending=0)
+    cost = RunCost(per_agent={}, usage=TokenUsage(0, 0, 0, 0), total_usd=0.0)
+    result = EvalResult(team_id=team_id, generation=team.get_generation(),
+                        eval_index=eval_index, attempts=1, provider_failures=[],
+                        outcome=outcome, score=None, cost=cost, eval_seconds=seconds,
+                        traceback=None, columns=[], fold_columns=[])
+    print_evaluation(result)
+    return result
 
 
 class Evaluator:
@@ -103,14 +128,22 @@ class Evaluator:
         header = {"team_id": team_id, "generation": team.get_generation(),
                   "eval_index": eval_index}
         provider_failures: List[str] = []
+        # One clock for the whole evaluation: a retry gets the time left, not a fresh limit.
+        limit = self.model_config.team_time_limit_s
+        deadline = None if limit is None else time.monotonic() + limit
+        delay = self.model_config.team_retry_delay_secs
         for attempt in range(1, max_attempts + 1):
             started = time.perf_counter()
             graph = self.build_graph(team)
             run = invoke_graph(graph.app, graph.kickoff_message,
                                recursion_limit=self.model_config.recursion_limit,
-                               time_limit_s=self.model_config.team_time_limit_s)
+                               time_limit_s=None if deadline is None
+                               else max(0.0, deadline - time.monotonic()))
             outcome = describe_outcome(run, graph.review_fields)
             if outcome.status is not RunStatus.PROVIDER or attempt == max_attempts:
+                break
+            if deadline is not None and deadline - time.monotonic() <= delay:
+                # No time left for another attempt: this lost one is the evaluation's.
                 break
             # Keep the lost attempt's transcript apart, so every run_history.log at the
             # Eval_{i} level is the attempt that counted.
@@ -118,7 +151,6 @@ class Evaluator:
             write_failed_attempt(lost_dir, run, outcome, attempt, max_attempts)
             write_worker_transcripts(lost_dir, run, workers, {**header, "attempt": attempt})
             provider_failures.append(str(run.error))
-            delay = self.model_config.team_retry_delay_secs
             print(f"    Team {team_id} eval {eval_index}: attempt {attempt}/{max_attempts} "
                   f"lost to the provider; retrying in {delay:g}s", flush=True)
             self.sleep(delay)

@@ -37,7 +37,7 @@ from ..Models.resources import ResourceAllocator, detect_resource_count
 from ..Utils.log import warn
 from ..Task.task import Task
 from ..Task.data_split import describe_split, write_split_manifest
-from ..Evaluation.evaluator import EvaluationRecorder, ProviderAbort
+from ..Evaluation.evaluator import EvaluationRecorder, ProviderAbort, stuck_result
 from ..Evaluation.result import EvalResult
 from ..Evaluation.scoring import assert_enough_per_class, score_holdout
 from ..Knowledge.catalog import assert_catalog_matches, load_catalog
@@ -57,6 +57,11 @@ from ..Reporting.generation_summary import (GenerationMember, GenerationSummary,
                                             append_generation_summary, print_generation_summary)
 from ..Reporting.holdout import (HOLDOUT_RESULTS, HoldoutResult, print_holdout_summary,
                                  write_holdout_results)
+
+# How far past team_time_limit_s an attempt may run before the driver kills it. Covers
+# what the evaluator's clock does not: the worker's first-time tool setup, the graph build
+# and scoring.
+STUCK_GRACE_S = 600.0
 
 @typechecked
 class EA:
@@ -774,7 +779,9 @@ class EA:
         when none are configured), so no two in flight share a (resource, model) deployment's
         token quota, and launches are at least ``stagger_seconds`` apart. A team's record is
         attached once its last attempt lands. ``teams`` must all be new genomes
-        (``collect_teams_to_evaluate``).
+        (``collect_teams_to_evaluate``). An attempt still running ``STUCK_GRACE_S`` past
+        ``team_time_limit_s`` is killed and recorded as truncated (``stuck_result``); the
+        others go on.
 
         ``ProviderAbort`` (too many evaluations in a row lost to the provider) cancels the
         attempts still running and saves the archive, so every team finished so far can be
@@ -805,6 +812,10 @@ class EA:
         seconds = [0.0] * len(teams)
         # handle -> (team position, eval index, resource id)
         inflight: Dict[Any, Tuple[int, int, int]] = {}
+        # handle -> when it was launched. An attempt still running STUCK_GRACE_S past
+        # team_time_limit_s is stuck outside the evaluator's own clock, and is killed.
+        launched_at: Dict[Any, float] = {}
+        limit = self.model_config.team_time_limit_s
         next_launch = 0.0
         peak = 0
 
@@ -828,9 +839,22 @@ class EA:
                 del work[i]  # the list shifts, so do not advance i
                 handle = self.backend.submit(teams[pos], team_ids[pos], eval_index, resource_id)
                 inflight[handle] = (pos, eval_index, resource_id)
+                launched_at[handle] = time.monotonic()
                 next_launch = time.monotonic() + self.stagger_seconds
                 peak = max(peak, len(inflight))
             return
+
+        def land(handle: Any, result: EvalResult) -> None:
+            """Record a finished (or killed) attempt and free its slot."""
+            pos, eval_index, resource_id = inflight.pop(handle)
+            del launched_at[handle]
+            if allocator is not None:
+                allocator.release(resource_id, model_sets[pos])
+            results[pos][eval_index] = result
+            seconds[pos] += result.eval_seconds
+            self.recorder.record(result)
+            if len(results[pos]) == self.eval_cnt:
+                self._archive_team(teams[pos], results[pos])
 
         try:
             launch_ready()
@@ -841,23 +865,33 @@ class EA:
                     launch_ready()
                     assert inflight, "nothing in flight and nothing launchable"
                     continue
+                if limit is not None:
+                    now = time.monotonic()
+                    stuck = [h for h, t in launched_at.items()
+                             if now - t >= limit + STUCK_GRACE_S]
+                    for handle in stuck:
+                        pos, eval_index, _ = inflight[handle]
+                        self.backend.cancel([handle], force=True)
+                        land(handle, stuck_result(self.run_context.run_dir, teams[pos],
+                                                  team_ids[pos], eval_index,
+                                                  now - launched_at[handle]))
+                    if stuck:
+                        launch_ready()
+                        continue
                 timeout = None
                 if work and len(inflight) < self.cores and time.monotonic() < next_launch:
                     # The stagger is what holds the next launch: wake up when it ends.
                     timeout = max(0.0, next_launch - time.monotonic())
+                if limit is not None:
+                    # Wake up when the oldest attempt would count as stuck.
+                    until_stuck = max(0.0, min(launched_at.values()) + limit + STUCK_GRACE_S
+                                      - time.monotonic())
+                    timeout = until_stuck if timeout is None else min(timeout, until_stuck)
                 finished = self.backend.wait(list(inflight), timeout)
                 if finished is None:
                     launch_ready()
                     continue
-                handle, result = finished
-                pos, eval_index, resource_id = inflight.pop(handle)
-                if allocator is not None:
-                    allocator.release(resource_id, model_sets[pos])
-                results[pos][eval_index] = result
-                seconds[pos] += result.eval_seconds
-                self.recorder.record(result)
-                if len(results[pos]) == self.eval_cnt:
-                    self._archive_team(teams[pos], results[pos])
+                land(*finished)
                 launch_ready()
         except BaseException as exc:
             self.backend.cancel(list(inflight))

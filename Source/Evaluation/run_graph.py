@@ -29,6 +29,8 @@ expired key cannot read as "every team this generation was terrible".
 
 from __future__ import annotations
 
+import queue
+import threading
 import time
 import traceback
 from dataclasses import dataclass
@@ -184,9 +186,10 @@ def invoke_graph(app: Any, user_message: str, recursion_limit: int,
             passes ``ModelConfig.recursion_limit``) so a forgotten argument cannot fall
             back to LangGraph's far smaller default.
         time_limit_s: wall-clock cap on the run (``ModelConfig.team_time_limit_s``);
-            None for no cap. Checked after every graph step, so one model call already
-            in flight still finishes (``request_timeout_s`` bounds it). Running out ends
-            the run as ``TeamTimeLimit``.
+            None for no cap. A hard wall: the graph streams on its own thread, and at
+            the deadline the run ends as ``TeamTimeLimit`` even when a model call or
+            tool is still in flight. The abandoned thread stops at its next graph step;
+            until then its call keeps running on the server.
     """
     last_state: Dict[str, Any] = initial_state(user_message)
     # Each agent invocation's namespace -> (messages it was given, its latest messages).
@@ -194,10 +197,23 @@ def invoke_graph(app: Any, user_message: str, recursion_limit: int,
     error: Optional[Exception] = None
     trace: Optional[str] = None
     deadline = None if time_limit_s is None else time.monotonic() + time_limit_s
+    steps: "queue.Queue[Any]" = queue.Queue()
+    stop = threading.Event()
+    threading.Thread(target=_stream, args=(app, last_state, recursion_limit, steps, stop),
+                     name="team-graph", daemon=True).start()
     try:
-        for namespace, state in app.stream(last_state,
-                                           config={"recursion_limit": recursion_limit},
-                                           stream_mode="values", subgraphs=True):
+        while True:
+            timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+            try:
+                item = steps.get(timeout=timeout)
+            except queue.Empty:
+                raise TeamTimeLimit(f"still running after team_time_limit_s "
+                                    f"({time_limit_s:g} s)") from None
+            if item is _STREAM_DONE:
+                break
+            if isinstance(item, _StreamFailed):
+                raise item.error
+            namespace, state = item
             if not namespace:
                 last_state = state
             else:
@@ -210,6 +226,8 @@ def invoke_graph(app: Any, user_message: str, recursion_limit: int,
         raise
     except Exception as e:
         error, trace = e, traceback.format_exc()
+    finally:
+        stop.set()
 
     infrastructure_error = error is not None and is_infrastructure_error(error)
     if error is not None:
@@ -223,6 +241,32 @@ def invoke_graph(app: Any, user_message: str, recursion_limit: int,
                     traceback=trace, infrastructure_error=infrastructure_error,
                     handoffs=_handoffs(agents, state),
                     agent_messages=[m for _, messages in agents.values() for m in messages])
+
+
+@dataclass
+class _StreamFailed:
+    """What the stream thread hands back when the graph raised."""
+
+    error: Exception
+
+
+_STREAM_DONE = object()
+
+
+def _stream(app: Any, state: Dict[str, Any], recursion_limit: int,
+            steps: "queue.Queue[Any]", stop: threading.Event) -> None:
+    """The stream thread: put every graph step on ``steps``, then ``_STREAM_DONE`` or a
+    ``_StreamFailed``. Returns at the first step after ``stop`` is set."""
+    try:
+        for step in app.stream(state, config={"recursion_limit": recursion_limit},
+                               stream_mode="values", subgraphs=True):
+            if stop.is_set():
+                return
+            steps.put(step)
+    except Exception as e:
+        steps.put(_StreamFailed(e))
+        return
+    steps.put(_STREAM_DONE)
 
 
 def _handoffs(agents: Dict[Tuple[str, ...], Tuple[int, List[Any]]],
