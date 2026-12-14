@@ -21,7 +21,8 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 from typeguard import typechecked
 
-from ..Optimizer.objectives import OBJECTIVE_COST_USD, VALID_OBJECTIVES
+from ..Optimizer.objectives import OBJECTIVE_USD_COST, VALID_OBJECTIVES
+from .archive_fronts import assert_apwt_present, assert_lineage_present, assert_usd_cost_present
 from .generation_summary import MEMBER_COLUMNS
 
 
@@ -40,8 +41,10 @@ class GenerationFrame:
 
     - candidates: every team that competed, failures included: the initial teams for
       generation -1, otherwise the carried population plus the offspring.
-    - origins: each candidate's origin ('init', 'carried', 'm', 'c' or 'cm').
-    - parents: each candidate's parent ids this generation; None unless bred.
+    - origins: each candidate's origin ('init', 'carried', 'm', 'c', 'cm' or 'r', the
+      random fallback).
+    - parents: each candidate's parent ids this generation; None unless bred from parents
+      (a random fallback has none).
     - fronts: each candidate's NSGA-II rank among the successful candidates; None
       for a failed team.
     - carried: the candidates that were the previous generation's survivors.
@@ -74,12 +77,15 @@ class RunHistory:
 def load_run_history(run_dir: str, objective_2: str) -> RunHistory:
     """Read ``archive.json`` and ``generation_members.csv`` from ``run_dir``.
 
-    ``objective_2`` must be the one the run optimized; the archive keeps both cost
-    and token count, so the files alone do not say which was ranked on.
+    ``objective_2`` must be the one the run optimized; the archive keeps both USD cost
+    and APWT, so the files alone do not say which was ranked on.
     """
     assert objective_2 in VALID_OBJECTIVES, f"Unknown objective_2: {objective_2}."
     with open(os.path.join(run_dir, "archive.json")) as f:
         archive = json.load(f)
+    assert_usd_cost_present(archive["teams"])
+    assert_apwt_present(archive["teams"])
+    assert_lineage_present(archive["teams"])
     teams = {int(entry["id"]): _team_point(entry, objective_2) for entry in archive["teams"]}
 
     members_path = os.path.join(run_dir, "generation_members.csv")
@@ -146,10 +152,9 @@ def _team_point(entry: Dict, objective_2: str) -> TeamPoint:
     """Median performance and objective 2 of one archive.json entry."""
     assert entry["performance"], f"Team {entry['id']} in archive.json was never evaluated."
     performance = float(np.median(entry["performance"]))
-    if objective_2 == OBJECTIVE_COST_USD:
-        objective2 = float(np.median(entry["cost"]))
+    if objective_2 == OBJECTIVE_USD_COST:
+        objective2 = float(np.median(entry["usd_cost"]))
     else:
-        # Rounded like Team.get_median_token_count.
-        objective2 = float(int(round(float(np.median(entry["token_count"])))))
+        objective2 = float(np.median(entry["apwt"]))
     return TeamPoint(id=int(entry["id"]), performance=performance, objective2=objective2,
                      failed=performance <= 0.0)
