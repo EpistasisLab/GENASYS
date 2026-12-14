@@ -50,7 +50,7 @@ class RunContext:
     factories: FactorySet
     model_config: ModelConfig
     cv_folds: int
-    seed: int
+    scoring_seed: int
     make_matcher: Callable[[], SemanticMatcher]
     make_retriever: Optional[Callable[[str], Retriever]]
     make_kg: Optional[Callable[[], KnowledgeGraph]]
@@ -104,7 +104,8 @@ def run_attempt(run: RunContext, team: Team, team_id: int, eval_index: int,
                                      run.model_config, resource=resource_id,
                                      build_model=run.build_model)
     evaluator = Evaluator(task=run.task, catalog=run.catalog, model_config=run.model_config,
-                          cv_folds=run.cv_folds, seed=run.seed, run_dir=run.run_dir,
+                          cv_folds=run.cv_folds, scoring_seed=run.scoring_seed,
+                          run_dir=run.run_dir,
                           build_graph=graph_builder)
     return evaluator.evaluate(team, team_id=team_id, eval_index=eval_index)
 
