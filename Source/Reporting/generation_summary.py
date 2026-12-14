@@ -4,16 +4,23 @@ as one row of generation_summary.csv.
 The EA computes every number in the record; this module only formats and writes it, so
 the console and the CSV always show the same values. Errors are not caught here; the EA
 catches them at its call site.
+
+This module also holds the names of the run's output files and the writer of
+offspring_accounting.csv. The run's file names live here so every reader uses the same ones,
+including the tests' run audit (Tests/run_audit.py), which can then read a run without importing
+the EA and loading Ray and the agent stack.
 """
 
 import csv
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from typeguard import typechecked
 
-from ..Optimizer.objectives import OBJECTIVE_COST_USD, PERFORMANCE_LABEL, format_objective_2
+from ..Optimizer.reproduction import BatchStats
+from ..Optimizer.objectives import (OBJECTIVE_APWT, OBJECTIVE_USD_COST, PERFORMANCE_LABEL,
+                                    format_objective_2)
 from ..Utils.log import format_duration
 
 # Cost in the console carries more places than on the plots: a team's median cost can
@@ -37,8 +44,7 @@ class GenerationSummary:
 
     Candidates are the distinct teams that competed this generation: the initial
     population, or the population plus offspring before truncation. Each one was
-    newly evaluated, carried over (a survivor of the previous generation), or
-    replayed from this run's archive or an external one.
+    newly evaluated or carried over (a survivor of the previous generation).
 
     The quartiles are over each team's median across its evaluations, split into
     successful and failed candidates; ``None`` when the group is empty. ROC-AUC is
@@ -47,29 +53,31 @@ class GenerationSummary:
     The totals add up every evaluation of every candidate, whether or not it was
     paid for this generation: an estimate of what evaluating all candidates would
     cost, for following the trend across generations, not this generation's spend.
-    Comparable across generations as long as every team carries the same number
-    of evaluations (the EA warns when a replayed team does not).
+    Comparable across generations, since every team carries eval_cnt evaluations.
     """
     generation: int
     n_candidates: int
     n_new: int
     n_carried: int
-    n_replayed_run: int
-    n_replayed_external: int
     n_successful: int
     n_failed: int
     n_survivors: int
     successful_roc_auc: Optional[Quartiles]
     successful_tokens: Optional[Quartiles]
-    successful_cost_usd: Optional[Quartiles]
+    successful_usd_cost: Optional[Quartiles]
+    successful_apwt: Optional[Quartiles]
     failed_tokens: Optional[Quartiles]
-    failed_cost_usd: Optional[Quartiles]
+    failed_usd_cost: Optional[Quartiles]
+    failed_apwt: Optional[Quartiles]
     total_tokens: int
-    total_cost_usd: float
+    total_usd_cost: float
+    total_apwt: float
     failed_total_tokens: int
-    failed_total_cost_usd: float
+    failed_total_usd_cost: float
+    failed_total_apwt: float
     failed_tokens_pct: float
-    failed_cost_pct: float
+    failed_usd_cost_pct: float
+    failed_apwt_pct: float
     generation_seconds: float
     evaluation_seconds: float
     team_seconds_mean: float
@@ -86,13 +94,15 @@ class GenerationSummary:
 _STATS = ("min", "q1", "median", "q3", "max")
 # Quartile fields of GenerationSummary and the decimals each is written with.
 _QUARTILE_FIELDS = (("successful_roc_auc", 6), ("successful_tokens", 1),
-                    ("successful_cost_usd", 6), ("failed_tokens", 1), ("failed_cost_usd", 6))
+                    ("successful_usd_cost", 6), ("successful_apwt", 1),
+                    ("failed_tokens", 1), ("failed_usd_cost", 6), ("failed_apwt", 1))
 _CSV_COLUMNS = (
-    "generation", "n_candidates", "n_new", "n_carried", "n_replayed_run",
-    "n_replayed_external", "n_successful", "n_failed", "n_survivors",
+    "generation", "n_candidates", "n_new", "n_carried", "n_successful", "n_failed",
+    "n_survivors",
     *[f"{field}_{stat}" for field, _ in _QUARTILE_FIELDS for stat in _STATS],
-    "total_tokens", "total_cost_usd", "failed_total_tokens", "failed_total_cost_usd",
-    "failed_tokens_pct", "failed_cost_pct",
+    "total_tokens", "total_usd_cost", "total_apwt",
+    "failed_total_tokens", "failed_total_usd_cost", "failed_total_apwt",
+    "failed_tokens_pct", "failed_usd_cost_pct", "failed_apwt_pct",
     "generation_seconds", "evaluation_seconds", "team_seconds_mean", "team_seconds_min",
     "team_seconds_max")
 
@@ -115,23 +125,59 @@ def append_generation_summary(summary: GenerationSummary, csv_path: str) -> None
         if write_header:
             writer.writerow(_CSV_COLUMNS)
         writer.writerow([
-            s.generation, s.n_candidates, s.n_new, s.n_carried, s.n_replayed_run,
-            s.n_replayed_external, s.n_successful, s.n_failed, s.n_survivors,
+            s.generation, s.n_candidates, s.n_new, s.n_carried, s.n_successful, s.n_failed,
+            s.n_survivors,
             *[cell for field, decimals in _QUARTILE_FIELDS
               for cell in _quartile_cells(getattr(s, field), decimals)],
-            s.total_tokens, f"{s.total_cost_usd:.6f}",
-            s.failed_total_tokens, f"{s.failed_total_cost_usd:.6f}",
-            f"{s.failed_tokens_pct:.2f}", f"{s.failed_cost_pct:.2f}",
+            s.total_tokens, f"{s.total_usd_cost:.6f}", f"{s.total_apwt:.6f}",
+            s.failed_total_tokens, f"{s.failed_total_usd_cost:.6f}",
+            f"{s.failed_total_apwt:.6f}",
+            f"{s.failed_tokens_pct:.2f}", f"{s.failed_usd_cost_pct:.2f}",
+            f"{s.failed_apwt_pct:.2f}",
             f"{s.generation_seconds:.2f}", f"{s.evaluation_seconds:.2f}",
             f"{s.team_seconds_mean:.2f}", f"{s.team_seconds_min:.2f}",
             f"{s.team_seconds_max:.2f}"])
     return
 
 
+# The run's status: written as incomplete at the start, and again as the run goes.
+RUN_STATUS = "run_status.json"
+# The run's archive. A run's folder must not already hold one when the run starts.
+ARCHIVE_JSON = "archive.json"
+# The rates each model is charged at in this run, as the config resolved them at its start.
+MODEL_RATES = "model_rates.json"
+# One row per generation, and one for the initial batch (generation -1).
+OFFSPRING_ACCOUNTING = "offspring_accounting.csv"
+ACCOUNTING_COLUMNS = ("generation", *(f.name for f in fields(BatchStats)), "evaluated", "failed")
+
+
+@typechecked
+def append_offspring_accounting(path: str, generation: int, stats: BatchStats,
+                                evaluated: int, failed: int) -> None:
+    """Append one generation's row to ``offspring_accounting.csv``: its batch counts, the
+    new configurations evaluated, and how many of those failed (median performance 0).
+    The header is written when the file is created. The initial batch is generation -1, with
+    only ``evaluated`` and ``failed`` filled in."""
+    assert evaluated >= 0 and failed >= 0, (evaluated, failed)
+    assert failed <= evaluated, f"{failed} failed of only {evaluated} evaluated."
+    write_header = not os.path.exists(path)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    row = [generation, *(getattr(stats, f.name) for f in fields(BatchStats)), evaluated, failed]
+    with open(path, "a", newline="") as f:
+        writer = csv.writer(f)
+        if write_header:
+            writer.writerow(ACCOUNTING_COLUMNS)
+        writer.writerow(row)
+    return
+
+
 # Where a candidate came from: an initial team (generation -1 only), a survivor of the
 # previous generation, or the variation that bred it this generation ('m' mutation,
-# 'c' crossover only, 'cm' crossover then mutation).
-MEMBER_ORIGINS = ("init", "carried", "m", "c", "cm")
+# 'c' crossover only, 'cm' crossover then mutation). 'r' is a random fallback:
+# an offspring slot that variation could not fill, drawn from the common sampler. It is
+# new this generation like a bred team, but it has no parents.
+MEMBER_ORIGINS = ("init", "carried", "m", "c", "cm", "r")
+# Origins whose teams were bred from parents. 'r' is deliberately not here: it has none.
 _BRED_ORIGINS = ("m", "c", "cm")
 
 
@@ -141,7 +187,8 @@ class GenerationMember:
 
     - origin: one of MEMBER_ORIGINS.
     - parent_ids: the archive ids of the parents that bred it this generation; a
-      mutation stores its single parent in both slots. None for 'init' and 'carried'.
+      mutation stores its single parent in both slots. None for 'init', 'carried' and
+      'r' (a random fallback has no parents).
     - front: its NSGA-II rank among the generation's successful candidates (0 is
       front zero). None for a failed team, which is never ranked.
     - successful: its median performance is above 0.0.
@@ -210,7 +257,11 @@ def append_generation_members(generation: int, members: List[GenerationMember],
 
 
 def _cost(value: float) -> str:
-    return format_objective_2(value, OBJECTIVE_COST_USD, _COST_DECIMALS)
+    return format_objective_2(value, OBJECTIVE_USD_COST, _COST_DECIMALS)
+
+
+def _apwt(value: float) -> str:
+    return format_objective_2(value, OBJECTIVE_APWT, 0)
 
 
 def _tokens(value: float) -> str:
@@ -240,22 +291,25 @@ def print_generation_summary(summary: GenerationSummary) -> None:
         f"  GENERATION {s.generation} SUMMARY",
         "=" * 80,
         f"  candidates          : {s.n_candidates} ({s.n_new} newly evaluated, "
-        f"{s.n_carried} carried over, {s.n_replayed_run + s.n_replayed_external} replayed: "
-        f"{s.n_replayed_run} this run, {s.n_replayed_external} external)",
+        f"{s.n_carried} carried over)",
         f"  survivors           : {s.n_survivors}",
         *_quartile_table("successful", s.n_successful, [
             (PERFORMANCE_LABEL, s.successful_roc_auc, lambda v: f"{v:.4f}"),
             ("tokens", s.successful_tokens, _tokens),
-            ("cost", s.successful_cost_usd, _cost)]),
+            ("usd_cost", s.successful_usd_cost, _cost),
+            ("apwt", s.successful_apwt, _apwt)]),
         *_quartile_table("failed", s.n_failed, [
             ("tokens", s.failed_tokens, _tokens),
-            ("cost", s.failed_cost_usd, _cost)]),
+            ("usd_cost", s.failed_usd_cost, _cost),
+            ("apwt", s.failed_apwt, _apwt)]),
         *_best_metrics_lines(s.best_metrics),
         f"  est. cost of evaluating all {s.n_candidates} candidates (every evaluation):",
-        f"    tokens  {s.total_tokens:,}  (failed {s.failed_total_tokens:,} = "
+        f"    tokens   {s.total_tokens:,}  (failed {s.failed_total_tokens:,} = "
         f"{s.failed_tokens_pct:.1f}%)",
-        f"    cost    {_cost(s.total_cost_usd)}  (failed {_cost(s.failed_total_cost_usd)} = "
-        f"{s.failed_cost_pct:.1f}%)",
+        f"    usd_cost {_cost(s.total_usd_cost)}  (failed {_cost(s.failed_total_usd_cost)} = "
+        f"{s.failed_usd_cost_pct:.1f}%)",
+        f"    apwt     {_apwt(s.total_apwt)}  (failed {_apwt(s.failed_total_apwt)} = "
+        f"{s.failed_apwt_pct:.1f}%)",
         f"  generation time     : {format_duration(s.generation_seconds)}",
         *[f"      {name:<16}: {format_duration(secs)}" for name, secs in s.stage_times.items()],
         f"  evaluation time     : {format_duration(s.evaluation_seconds)}",
