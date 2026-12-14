@@ -51,7 +51,7 @@ _INIT_PROVIDER = {"azure_anthropic": "anthropic"}
 # Azure OpenAI caches repeated input by itself; Anthropic caches only when a request
 # asks, so without this a Claude agent pays the full input price for its whole history
 # on every call, and the cost objective would penalize Claude for a setup difference.
-# 5-minute lifetime; writes are priced by cache_write_input_per_million.
+# 5-minute lifetime; writes are priced by each rate block's cache_write_input.
 _ANTHROPIC_CACHE_CONTROL = {"type": "ephemeral"}
 
 # Stand-in credentials for check_param_names: a client needs a key and an endpoint to
