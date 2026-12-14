@@ -3,16 +3,42 @@
 Reproduction is the only class that creates or alters teams, so it owns every check
 on them: each team it returns is one of the topology's allowed teams, and every
 blueprint on it names a configured model with parameters from that model's space.
+
+It also fills each generation's offspring batch with configurations the run has not
+evaluated (``fill_offspring_batch``), and holds the counts of that fill (``BatchStats``).
 """
 
+from dataclasses import dataclass
 from typeguard import typechecked
-from typing import List, Tuple, Dict, Any
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import numpy as np
 
 from ..Agents.blueprint import BluePrint
-from ..Team_Builder.team import Team
+from ..Team_Builder.team import RANDOM_FALLBACK, Team
 from ..Team_Builder.topology import SUPERVISOR, TopologyRules
 from ..Models.model_config import ModelConfig
+
+# Parents each variation operator consumes: mutation draws one, crossover two.
+PARENTS_PER_OP = {'m': 1, 'c': 2}
+
+
+@dataclass
+class BatchStats:
+    """The counts from one batch, or from the generation -1 row of the accounting CSV.
+
+    Proposal counts (variation) and fallback counts are kept apart. Every proposal is either
+    accepted as evolved or rejected as one of the three duplicate kinds, and every fallback
+    draw is either accepted or a ``fallback_dups``.
+    """
+    proposals: int = 0          # variation proposals made
+    dup_population: int = 0     # proposals rejected: matches a current population member
+    dup_batch: int = 0          # proposals rejected: matches an offspring already accepted
+    dup_archive: int = 0        # proposals rejected: evaluated earlier, not in the population
+    accepted_evolved: int = 0   # proposals accepted
+    fallback_draws: int = 0     # random draws made after variation gave up
+    fallback_dups: int = 0      # fallback draws rejected, from any source
+    accepted_fallback: int = 0  # fallback draws accepted
+    unfilled_slots: int = 0     # slots that neither variation nor fallback could fill
 
 
 @typechecked
@@ -142,13 +168,23 @@ class Reproduction:
         return {param: self._draw(rng, values)
                 for param, values in self.model_config.param_space(model).items()}
 
-    def generate_random_team(self, rng: np.random.Generator, generation: int) -> Team:
-        """A uniformly random allowed team with random blueprints; an unparented root."""
+    def generate_random_team(self, rng: np.random.Generator, generation: int,
+                             variation: Optional[str] = None) -> Team:
+        """A uniformly random allowed team with random blueprints, and no parents.
+
+        The initial population calls this with ``variation=None`` in generation -1, which
+        makes an unparented root. A random fallback calls it with ``variation=RANDOM_FALLBACK``
+        in a generation >= 0, so the team is labelled as drawn rather than bred. Both use the
+        same sampler and RNG calls.
+        """
+        assert variation in (None, RANDOM_FALLBACK), (
+            f"A randomly drawn team is a root (None) or a random fallback "
+            f"({RANDOM_FALLBACK!r}), not {variation!r}.")
         allowed = self.topology.allowed_teams
         composition = allowed[int(rng.integers(len(allowed)))]
         roster = {role: self.generate_random_blueprint(rng) for role in sorted(composition)}
         return Team(roster=roster, parent_id0=-1, parent_id1=-1, generation=int(generation),
-                    variation=None)
+                    variation=variation)
 
     # ------------------------------------------------------------ variation
 
@@ -159,93 +195,99 @@ class Reproduction:
         Each offspring is a crossover with probability ``crossover_prob`` and a
         mutation otherwise. Returns the operator sequence and the total number of
         parents it consumes (mutation draws 1, crossover draws 2). Whether a
-        crossover child is then mutated is decided later, in produce_offspring.
+        crossover child is then mutated is decided by propose_offspring.
         """
-        parent_count = {'m': 1, 'c': 2}
-
         order = rng.choice(['m', 'c'], offspring_cnt,
                            p=[1.0 - self.crossover_prob, self.crossover_prob])
         order = [str(op) for op in order]
 
         assert len(order) == offspring_cnt
-        return order, int(sum(parent_count[op] for op in order))
+        return order, int(sum(PARENTS_PER_OP[op] for op in order))
 
-    def produce_offspring(self,
-                          rng: np.random.Generator,
-                          offspring_cnt: int,
-                          population: List[Team],
-                          parent_ids: List[int],
-                          order: List[str],
-                          population_ids: List[int],
-                          generation: int) -> List[Team]:
-        """Generate offspring teams based on the given order of variation operations.
+    @staticmethod
+    def split_parents(order: List[str], parent_ids: List[int]) -> List[List[int]]:
+        """The parents of each slot: slot ``i`` takes the next ``PARENTS_PER_OP[order[i]]`` ids.
 
-        A 'm' offspring is a mutation of a single parent. A 'c' offspring is a
-        crossover of two parents, after which mutation is applied with probability
-        ``1 - crossover_prob`` (and always applied when both parents are the same
-        Team). The two are coupled on purpose to keep one knob: raising crossover_prob
-        also lowers how often a crossover child is mutated, so more of them are exact
-        recombinations (and more land on an already-archived genome).
-
-        ``population_ids[i]`` is the archive id of ``population[i]``, so each
-        offspring can be stamped with the archive ids of the parent(s) it was
-        actually built from; ``generation`` is the generation these offspring
-        belong to. A mutation records its single parent's id in both slots; a
-        crossover records its two parents' ids, and the follow-up mutation (if any)
-        keeps those two ids rather than pointing at the intermediate crossover
-        child, which is never archived.
-
-        Each offspring is labelled with the operators that ran on it: 'm' for a
-        mutation, 'c' for a crossover left as is, 'cm' for a crossover followed by
-        mutation. The label says which operators ran, not whether they changed
-        anything.
-
-        Every offspring is checked with ``validate_team`` before it is returned.
+        ``variation_order`` and ``parent_selection`` draw for the whole batch at once, so the ids
+        come back in one flat list, in slot order. This cuts that list into one list per slot, so
+        each slot keeps the parents it was given for all of its variation tries. Every id must be
+        used: a count mismatch would mean a slot bred from the wrong parents.
         """
+        slots: List[List[int]] = []
+        position = 0
+        for op in order:
+            count = PARENTS_PER_OP[op]
+            slots.append(list(parent_ids[position:position + count]))
+            position += count
+        assert position == len(parent_ids), (
+            f"The operators take {position} parents but {len(parent_ids)} were drawn.")
+        return slots
 
-        assert len(parent_ids) > 0
-        assert len(population) > 0
-        assert offspring_cnt > 0
+    def propose_offspring(self,
+                          rng: np.random.Generator,
+                          population: List[Team],
+                          population_ids: List[int],
+                          parent_ids: List[int],
+                          op: str,
+                          generation: int) -> Team:
+        """One offspring, bred from the population members at ``parent_ids`` by ``op``.
+
+        This is the one breeding entry point. Each batch is filled by calling it once per
+        variation try (``fill_offspring_batch``). The parents and operator are the slot's own, drawn
+        before the batch starts (``split_parents``), so every try of a slot passes the same
+        ``parent_ids`` and ``op``; only the variation differs between tries.
+
+        ``op`` is 'm' (one parent) or 'c' (two parents, which may be the same position).
+        ``population_ids[i]`` is the archive id of ``population[i]``, so the offspring is
+        stamped with the archive ids of the parent(s) it was actually built from, and
+        ``generation`` is the generation it belongs to. A mutation records its single parent's
+        id in both slots. A crossover records its two parents' ids, and the follow-up mutation
+        (if any) keeps those two ids rather than pointing at the intermediate crossover child,
+        which is never archived.
+
+        A 'c' child is mutated with probability ``1 - crossover_prob``, and always when both
+        parents are the same position. The two are coupled on purpose, to keep one knob: raising
+        crossover_prob also lowers how often a crossover child is mutated, so more of them are
+        exact recombinations (and more are rejected as already evaluated).
+
+        Each offspring is labelled with the operators that ran on it: 'm' for a mutation, 'c'
+        for a crossover left as is, 'cm' for a crossover followed by mutation. The label says
+        which operators ran, not whether they changed anything. Every offspring is checked with
+        ``validate_team`` before it is returned.
+
+        The RNG calls are made in a fixed order, so a fixed seed gives the same offspring.
+        """
+        assert len(population) > 0, "Population is empty; nothing to breed from."
         assert len(population_ids) == len(population), (
             f"population_ids ({len(population_ids)}) must line up with population "
             f"({len(population)}).")
         assert generation >= 0, f"Generation must be non-negative: {generation}."
+        assert op in PARENTS_PER_OP, f"Unknown operator: {op}"
+        assert len(parent_ids) == PARENTS_PER_OP[op], (
+            f"Operator '{op}' takes {PARENTS_PER_OP[op]} parent(s), got {len(parent_ids)}.")
 
-        offspring = []
+        if op == 'm':
+            parent_idx = parent_ids[0]
+            parent_arch_id = int(population_ids[parent_idx])
+            off = self.mutate(rng, population[parent_idx],
+                              parent_id0=parent_arch_id, parent_id1=parent_arch_id,
+                              generation=generation, variation='m')
+        else:
+            a_idx, b_idx = parent_ids
+            a_arch_id, b_arch_id = int(population_ids[a_idx]), int(population_ids[b_idx])
+            off = self.crossover(rng, population[a_idx], population[b_idx],
+                                 parent_id0=a_arch_id, parent_id1=b_arch_id,
+                                 generation=generation, variation='c')
 
-        p_id = 0
-        for op in order:
-            if op == 'm':
-                parent_idx = parent_ids[p_id]
-                parent_arch_id = int(population_ids[parent_idx])
-                off = self.mutate(rng, population[parent_idx],
-                                  parent_id0=parent_arch_id, parent_id1=parent_arch_id,
-                                  generation=generation, variation='m')
-                p_id += 1
-            elif op == 'c':
-                a_idx, b_idx = parent_ids[p_id], parent_ids[p_id+1]
-                a_arch_id, b_arch_id = int(population_ids[a_idx]), int(population_ids[b_idx])
-                off = self.crossover(rng, population[a_idx], population[b_idx],
-                                     parent_id0=a_arch_id, parent_id1=b_arch_id,
-                                     generation=generation, variation='c')
+            if a_idx == b_idx or rng.random() < 1.0 - self.crossover_prob:
+                # Preserve the crossover's lineage through the follow-up mutation:
+                # the two real parents, not the throwaway crossover child.
+                off = self.mutate(rng, off,
+                                  parent_id0=a_arch_id, parent_id1=b_arch_id,
+                                  generation=generation, variation='cm')
 
-                if a_idx == b_idx or rng.random() < 1.0 - self.crossover_prob:
-                    # Preserve the crossover's lineage through the follow-up mutation:
-                    # the two real parents, not the throwaway crossover child.
-                    off = self.mutate(rng, off,
-                                      parent_id0=a_arch_id, parent_id1=b_arch_id,
-                                      generation=generation, variation='cm')
-                p_id += 2
-            else:
-                raise ValueError(f"Unknown operator: {op}")
-
-            self.validate_team(off)
-            offspring.append(off)
-
-        assert len(offspring) == offspring_cnt
-        assert p_id == len(parent_ids)
-
-        return offspring
+        self.validate_team(off)
+        return off
 
     def mutate(self, rng: np.random.Generator, parent: Team,
                parent_id0: int, parent_id1: int,
@@ -353,7 +395,7 @@ class Reproduction:
 
         ``parent_id0``/``parent_id1`` are the two parents' archive ids and are
         stamped onto the offspring as its lineage, alongside ``generation`` and
-        ``variation`` ('c'; produce_offspring re-labels it 'cm' if it then mutates
+        ``variation`` ('c'; propose_offspring re-labels it 'cm' if it then mutates
         it). All four are required, so an offspring can never be recorded with no
         lineage by omission.
         """
@@ -404,3 +446,148 @@ class Reproduction:
             repaired[role] = (self._draw(rng, holders)[role] if holders
                               else self.generate_random_blueprint(rng))
         return repaired
+
+    # ------------------------------------------------------------ batch filling
+    #
+    # Fill one offspring batch with configurations the run has not evaluated before. A run
+    # evaluates a fixed number of distinct configurations (``pop_size x (gens + 1)``), so each
+    # generation's batch must be full of new teams before anything is evaluated. A rejected
+    # proposal costs nothing: it is never evaluated, and the batch just tries again.
+    #
+    # For each slot, in slot order:
+    #   1. Up to ``max_variation_proposals`` variation tries, each ``vary(slot)``. The caller fixes
+    #      the slot's operator and parents before the batch starts, so every try of a slot builds
+    #      from the same parents; only the variation is redrawn. The first try whose key is new is
+    #      accepted, and its key is added to the batch's keys at once, so a later slot cannot
+    #      accept the same configuration.
+    #   2. If variation gives up, up to ``max_fallback_draws`` draws from ``draw_random``, the
+    #      common sampler, with the same checks. Their label is ``RANDOM_FALLBACK``. The slot's
+    #      parents are unused from then on.
+    #   3. If both run out, the slot is counted in ``unfilled_slots`` and the batch moves on. The
+    #      batch is then short, and the caller records why.
+    #
+    # A slot therefore becomes random only when its own parents cannot produce anything new.
+    #
+    # A candidate is a duplicate if its key is in the population, in the batch already, or in the
+    # archive (evaluated earlier in the run, possibly no longer in the population). It is counted
+    # under the first of those that matches.
+    #
+    # ``fill_offspring_batch`` takes callables and knows nothing about the EA, Ray or credentials,
+    # so it can be tested with stub functions.
+
+    @staticmethod
+    def _duplicate_source(team_key: str, population_keys: Set[str], batch_keys: Set[str],
+                          archive_keys: Set[str]) -> Optional[str]:
+        """Where ``team_key`` already occurs ('population', 'batch' or 'archive'), or None if new.
+
+        Checked in that order, so a configuration in the population is never counted under
+        the archive, even though every population member is also archived.
+        """
+        if team_key in population_keys:
+            return "population"
+        if team_key in batch_keys:
+            return "batch"
+        if team_key in archive_keys:
+            return "archive"
+        return None
+
+    @staticmethod
+    def fill_offspring_batch(
+            batch_size: int,
+            vary: Callable[[int], Team],
+            draw_random: Callable[[], Team],
+            key: Callable[[Team], str],
+            population_keys: Set[str],
+            archive_keys: Set[str],
+            max_variation_proposals: int,
+            max_fallback_draws: int) -> Tuple[List[Team], BatchStats]:
+        """Up to ``batch_size`` teams, each with a key that is new to the run, and the counts.
+
+        The caller chooses each slot's operator and parents before calling this, so this
+        function never picks parents. It only decides which slot's tries to make and when a
+        slot has had enough.
+
+        Args:
+            batch_size: slots to fill. The batch may come back shorter (``unfilled_slots``).
+            vary: one variation try for a slot, given the slot index (0-based). It builds the
+                offspring from that slot's operator and parents, so each call for the same slot
+                uses the same operator and parents, and only the variation is redrawn. Slot
+                ``i`` is called until it is filled or exhausted, before slot ``i + 1`` starts.
+            draw_random: one fallback draw, labelled as a random fallback by the caller.
+            key: the genome key of a team (``Archive.key``).
+            population_keys: keys of the current population members.
+            archive_keys: keys of every configuration evaluated earlier in the run.
+            max_variation_proposals: proposals per slot before falling back, counting the first.
+            max_fallback_draws: random draws per slot after variation gives up. Zero means no
+                fallback, so a slot variation cannot fill stays empty.
+
+        Returns:
+            The accepted teams in slot order, and a BatchStats. Checked before returning:
+            proposals = accepted_evolved + the three proposal-duplicate counts; fallback draws
+            = accepted_fallback + fallback_dups; and accepted + unfilled_slots = batch_size.
+        """
+        assert batch_size > 0, f"batch_size must be positive: {batch_size}."
+        assert max_variation_proposals >= 1, (
+            f"max_variation_proposals must be at least 1: {max_variation_proposals}.")
+        assert max_fallback_draws >= 0, (
+            f"max_fallback_draws cannot be negative: {max_fallback_draws}.")
+
+        duplicate_source = Reproduction._duplicate_source
+        stats = BatchStats()
+        accepted: List[Team] = []
+        batch_keys: Set[str] = set()
+
+        for slot in range(batch_size):
+            filled = False
+
+            for _ in range(max_variation_proposals):
+                team = vary(slot)
+                stats.proposals += 1
+                team_key = key(team)
+                source = duplicate_source(team_key, population_keys, batch_keys, archive_keys)
+                if source is None:
+                    accepted.append(team)
+                    batch_keys.add(team_key)
+                    stats.accepted_evolved += 1
+                    filled = True
+                    break
+                if source == "population":
+                    stats.dup_population += 1
+                elif source == "batch":
+                    stats.dup_batch += 1
+                else:
+                    stats.dup_archive += 1
+
+            if filled:
+                continue
+
+            for _ in range(max_fallback_draws):
+                team = draw_random()
+                stats.fallback_draws += 1
+                team_key = key(team)
+                if duplicate_source(team_key, population_keys, batch_keys, archive_keys) is None:
+                    accepted.append(team)
+                    batch_keys.add(team_key)
+                    stats.accepted_fallback += 1
+                    filled = True
+                    break
+                stats.fallback_dups += 1
+
+            if not filled:
+                stats.unfilled_slots += 1
+
+        # Each proposal is accepted or counted as one duplicate kind, and each fallback draw
+        # likewise. A slot that fell back already counted its proposals above, so it is not
+        # added again here.
+        assert stats.proposals == (stats.dup_population + stats.dup_batch + stats.dup_archive
+                                   + stats.accepted_evolved), (
+            f"proposal accounting does not add up: {stats}")
+        assert stats.fallback_draws == stats.fallback_dups + stats.accepted_fallback, (
+            f"fallback accounting does not add up: {stats}")
+        assert len(accepted) == stats.accepted_evolved + stats.accepted_fallback, (
+            f"{len(accepted)} accepted teams but the counts say "
+            f"{stats.accepted_evolved + stats.accepted_fallback}.")
+        assert len(accepted) + stats.unfilled_slots == batch_size, (
+            f"{len(accepted)} accepted and {stats.unfilled_slots} unfilled do not fill "
+            f"{batch_size} slots.")
+        return accepted, stats
