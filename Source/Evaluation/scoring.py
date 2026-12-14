@@ -84,14 +84,15 @@ class HoldoutScore:
     feature_importances: Dict[str, float]
 
 
-def _new_model(seed: int) -> XGBClassifier:
+def _new_model(scoring_seed: int) -> XGBClassifier:
     """The one classifier configuration, so every fold and the holdout fit match.
-    Using default hyperparameters except for the random seed, which is fixed for reproducibility."""
+    Default hyperparameters except for the random seed, which is the scoring seed: it is
+    fixed across every arm and run so that scores only differ by the team they score."""
     return XGBClassifier(
         n_estimators=100,
         max_depth=3,
         learning_rate=0.1,
-        random_state=seed,
+        random_state=scoring_seed,
         eval_metric="logloss",
     )
 
@@ -162,7 +163,7 @@ def assert_enough_per_class(y: np.ndarray, n_folds: int) -> None:
 
 @typechecked
 def cross_validate(frame: pd.DataFrame, target_column: str, n_folds: int,
-                   seed: int) -> CVScore:
+                   scoring_seed: int) -> CVScore:
     """Stratified ``n_folds``-fold XGBoost cross-validation of ``frame``.
 
     Args:
@@ -171,9 +172,9 @@ def cross_validate(frame: pd.DataFrame, target_column: str, n_folds: int,
         target_column: the 0/1 label column in ``frame``.
         n_folds: number of folds. Both classes need at least this many rows
             (``assert_enough_per_class``); it is never silently reduced.
-        seed: the EA's ``seed``. Fixes the fold assignment and XGBoost's seed, so
-            every team in a run is scored on the same folds and a re-run with the
-            same seed reproduces every score.
+        scoring_seed: fixes the fold assignment and XGBoost's seed. It is the run's
+            scoring seed, not the search seed, so every team in every run is scored on
+            the same folds, and a re-run with the same scoring seed reproduces every score.
 
     Raises:
         AssertionError: no feature columns, a target that is not 0/1, or too few rows
@@ -189,14 +190,13 @@ def cross_validate(frame: pd.DataFrame, target_column: str, n_folds: int,
     y = frame[target_column].to_numpy()
     assert_enough_per_class(y, n_folds)
 
-    # todo: @ag check to make sure this is even needed. Weird edge case found
     X = frame[feature_columns].set_axis(xgboost_columns(feature_columns), axis=1)
 
-    splitter = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    splitter = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=scoring_seed)
     fold_metrics: List[Dict[str, float]] = []
     importances: List[np.ndarray] = []
     for train_idx, val_idx in splitter.split(X, y):
-        model = _new_model(seed)
+        model = _new_model(scoring_seed)
         model.fit(X.iloc[train_idx], y[train_idx], verbose=False)
         y_proba = model.predict_proba(X.iloc[val_idx])[:, 1]
         fold_metrics.append(_metrics_from_proba(y[val_idx], y_proba))
@@ -218,7 +218,7 @@ def cross_validate(frame: pd.DataFrame, target_column: str, n_folds: int,
 
 @typechecked
 def score_holdout(dev_frame: pd.DataFrame, holdout_frame: pd.DataFrame, target_column: str,
-                  seed: int) -> HoldoutScore:
+                  scoring_seed: int) -> HoldoutScore:
     """Fit one XGBoost model on all of ``dev_frame`` and score it once on ``holdout_frame``.
 
     Args:
@@ -226,7 +226,7 @@ def score_holdout(dev_frame: pd.DataFrame, holdout_frame: pd.DataFrame, target_c
         holdout_frame: the same features built from the holdout with ``fit_df`` set to
             the dev split, so its columns and scaling are the ones the model trains on.
         target_column: the 0/1 label column of both frames.
-        seed: the EA's ``seed``, the same XGBoost seed cross-validation used.
+        scoring_seed: the run's scoring seed, the same XGBoost seed cross-validation used.
 
     Raises:
         AssertionError: the frames' columns differ, there are no feature columns, or
@@ -250,7 +250,7 @@ def score_holdout(dev_frame: pd.DataFrame, holdout_frame: pd.DataFrame, target_c
         assert labels == [0, 1], f"the {name} labels must be both 0 and 1: {labels}"
 
     names = xgboost_columns(feature_columns)
-    model = _new_model(seed)
+    model = _new_model(scoring_seed)
     model.fit(dev_frame[feature_columns].set_axis(names, axis=1), y_dev, verbose=False)
     y_proba = model.predict_proba(holdout_frame[feature_columns].set_axis(names, axis=1))[:, 1]
 
