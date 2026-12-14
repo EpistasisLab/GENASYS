@@ -67,14 +67,14 @@ class Evaluator:
 
     @typechecked
     def __init__(self, task: Task, catalog: Dict[str, CatalogEntry],
-                 model_config: ModelConfig, cv_folds: int, seed: int, run_dir: str,
+                 model_config: ModelConfig, cv_folds: int, scoring_seed: int, run_dir: str,
                  build_graph: GraphBuilder,
                  sleep: Callable[[float], None] = time.sleep) -> None:
         """
         Args:
             catalog: from ``load_catalog``, already checked against the dataset.
-            cv_folds / seed: passed to ``cross_validate``; the EA's ``seed``, so every
-                team is scored on the same folds.
+            cv_folds / scoring_seed: passed to ``cross_validate``. The scoring seed, not the
+                search seed, so every team in every run is scored on the same folds.
             run_dir: ``{save_directory}/runs/{task_name}``.
             build_graph: compiles a team (``Team_Builder/graph.py``).
             sleep: waits out ``team_retry_delay_secs``; replaced in tests.
@@ -84,7 +84,7 @@ class Evaluator:
         self.catalog = catalog
         self.model_config = model_config
         self.cv_folds = cv_folds
-        self.seed = seed
+        self.scoring_seed = scoring_seed
         self.run_dir = run_dir
         self.build_graph = build_graph
         self.sleep = sleep
@@ -150,7 +150,7 @@ class Evaluator:
         names = [f.feature_name for f in outcome.features]
         frame, sources = build_feature_frame_with_sources(dev, names, self.catalog, target,
                                                           fit_df=dev)
-        score = cross_validate(frame, target, n_folds=self.cv_folds, seed=self.seed)
+        score = cross_validate(frame, target, n_folds=self.cv_folds, scoring_seed=self.scoring_seed)
 
         def columns_for(importances: Dict[str, float]) -> List[FeatureColumn]:
             return feature_columns(frame, target, sources, outcome.features, self.catalog,
