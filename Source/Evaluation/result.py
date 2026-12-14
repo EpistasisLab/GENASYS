@@ -134,15 +134,19 @@ class EvalResult:
         """Mean cross-validated ROC-AUC on the dev split; 0.0 when not scored."""
         return float(self.score.metrics["roc_auc"]) if self.score is not None else 0.0
 
-    @property
-    def token_count(self) -> int:
-        return self.cost.usage.total_tokens
-
     def team_kwargs(self) -> Dict[str, Any]:
         """The arguments of ``Team.set_evaluation_result`` for this evaluation."""
+        usage = self.cost.usage
         return {"performance": self.performance,
-                "token_count": self.token_count,
+                "token_count": usage.total_tokens,
+                "input_tokens": usage.input_tokens,
+                "output_tokens": usage.output_tokens,
+                "cached_input_tokens": usage.cached_input_tokens,
+                "cache_write_input_tokens": usage.cache_write_input_tokens,
+                "usd_cost": self.cost.usd_cost,
+                "apwt": self.cost.apwt,
+                "agent_usage": {role: agent.to_dict()
+                                for role, agent in self.cost.per_agent.items()},
                 "eval_seconds": self.eval_seconds,
                 "metrics": dict(self.score.metrics) if self.score is not None else {},
-                "features": [asdict(r) for r in self.outcome.features],
-                "cost": self.cost.total_usd}
+                "features": [asdict(r) for r in self.outcome.features]}
