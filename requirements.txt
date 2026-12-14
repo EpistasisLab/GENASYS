@@ -24,7 +24,7 @@ langchain-anthropic
 # openai<3 pin (pip prints a resolver warning). Functionally fine today -- litellm's
 # price table and the azure_openai path both still work -- but watch that pin.
 langchain-azure-ai
-# Per-token rates for cost_usd. model_config.py imports it lazily and falls back
+# Per-token rates for usd_cost. model_config.py imports it lazily and falls back
 # to the rates written in model_config.json if it is missing, so a node without it
 # still prices a run -- just from a file that can go stale. Note this is what forces
 # tokenizers>=0.21 below: litellm requires it, and the old 0.19.1 pin conflicted.
