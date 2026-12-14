@@ -2,9 +2,10 @@
 
 ``aggregate_usage`` reads ``usage_metadata`` off every message of a run
 (``GraphRun.all_messages``: the team's messages plus the worker turns that never reach
-the team's state) and sums it by the agent name LangGraph stamps on each message; ``price_usage`` prices each agent's
-tokens at its own model's rates (``ModelConfig.price_agent``). The total tokens or the
-total dollars become the team's objective_2.
+the team's state) and sums it by the agent name LangGraph stamps on each message; ``price_usage``
+measures each agent's tokens twice, at its own model's ``usd`` rates and at its ``apwt`` rates
+(``ModelConfig.measure_agent``). Both totals are recorded for every evaluation; the run's
+objective_2 picks one of them.
 
 Every token-bearing message must name a roster agent. ``graph.py`` gives each agent its
 role name, so a message with no name, or one naming an agent the team does not have, is
@@ -19,6 +20,7 @@ from typing import Any, Dict, Mapping, Sequence
 from typeguard import typechecked
 
 from ..Models.model_config import ModelConfig
+from ..Optimizer.objectives import OBJECTIVE_APWT, OBJECTIVE_USD_COST
 
 # Our key -> the names providers report it under (LangChain's first, then OpenAI's raw).
 _COUNT_KEYS = {
@@ -33,7 +35,7 @@ class TokenUsage:
 
     ``cached_input_tokens`` (cache reads) and ``cache_write_input_tokens`` (cache
     writes) are parts of ``input_tokens``, not extra amounts; each is billed at its
-    own rate (``ModelConfig.price_agent``).
+    own rate (``ModelConfig.measure_agent``).
     """
 
     input_tokens: int
@@ -65,20 +67,44 @@ class RunUsage:
 class AgentCost:
     model: str
     usage: TokenUsage
-    cost_usd: float
+    usd_cost: float
+    apwt: float
+
+    def to_dict(self) -> Dict[str, Any]:
+        """This agent's share of a run, in the shape ``archive.json`` stores it.
+
+        This is the one place that shape is defined. ``AGENT_USAGE_KEYS`` is taken from
+        its output, so ``Team.set_evaluation_result`` checks against the same keys.
+        """
+        return {"model": self.model,
+                "input_tokens": self.usage.input_tokens,
+                "output_tokens": self.usage.output_tokens,
+                "cached_input_tokens": self.usage.cached_input_tokens,
+                "cache_write_input_tokens": self.usage.cache_write_input_tokens,
+                "total_tokens": self.usage.total_tokens,
+                "usd_cost": self.usd_cost,
+                "apwt": self.apwt}
+
+
+# The keys of one agent's dict in archive.json. Derived from to_dict, so the shape is
+# written in one place only.
+AGENT_USAGE_KEYS = frozenset(
+    AgentCost(model="", usage=NO_USAGE, usd_cost=0.0, apwt=0.0).to_dict())
 
 
 @dataclass(frozen=True)
 class RunCost:
     """A run's cost and tokens, per agent and in total.
 
-    ``usage.total_tokens`` and ``total_usd`` are the two candidates for objective_2
-    (``token_count`` / ``cost_usd``), so either can be optimized from this one result.
+    ``usage.total_tokens``, ``usd_cost`` and ``apwt`` are the candidates for objective_2
+    (``token_count`` is recorded but no longer optimized), so either measure can be
+    optimized from this one result.
     """
 
     per_agent: Dict[str, AgentCost]
     usage: TokenUsage
-    total_usd: float
+    usd_cost: float
+    apwt: float
 
 
 @typechecked
@@ -152,13 +178,17 @@ def price_usage(usage: RunUsage, role_to_model: Dict[str, str],
     assert not strangers, \
         (f"token usage under {strangers}, which are not on the team's roster "
          f"{sorted(role_to_model)}; message names must be the roster's role names")
+    def measure(role: str, tokens: TokenUsage, measure_name: str) -> float:
+        return config.measure_agent(role_to_model[role], measure_name, tokens.input_tokens,
+                                    tokens.output_tokens, tokens.cached_input_tokens,
+                                    tokens.cache_write_input_tokens)
+
     per_agent = {
         role: AgentCost(model=role_to_model[role], usage=tokens,
-                        cost_usd=config.price_agent(role_to_model[role], tokens.input_tokens,
-                                                    tokens.output_tokens,
-                                                    tokens.cached_input_tokens,
-                                                    tokens.cache_write_input_tokens))
+                        usd_cost=measure(role, tokens, OBJECTIVE_USD_COST),
+                        apwt=measure(role, tokens, OBJECTIVE_APWT))
         for role, tokens in usage.per_agent.items()
     }
     return RunCost(per_agent=per_agent, usage=usage.total,
-                   total_usd=sum(cost.cost_usd for cost in per_agent.values()))
+                   usd_cost=sum((cost.usd_cost for cost in per_agent.values()), 0.0),
+                   apwt=sum((cost.apwt for cost in per_agent.values()), 0.0))
