@@ -7,17 +7,21 @@ loudly instead of degrading to zero pricing. Companion modules: ``litellm_rates`
 (litellm's price table), ``credentials`` (provider keys, .env), ``resources`` (Azure
 resource variables).
 
-Dollars are the second NSGA-II objective because raw token counts are not comparable
-across models that differ in price; ``price_agent`` turns one agent's tokens into USD.
+Every model defines two rate blocks with the same keys and arithmetic: ``usd`` (dollars,
+the usd_cost objective) and ``apwt`` (Active-Parameter-Weighted Tokens, the apwt
+objective). Which one a run optimizes is a config switch; both are always recorded.
+``measure_agent`` turns one agent's tokens into either measure.
 """
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar, Dict, Iterable, List, Optional, Set, Tuple
 
+from ..Optimizer.objectives import OBJECTIVE_USD_COST, VALID_OBJECTIVES
 from ..Utils.log import warn
 from .credentials import load_dotenv_once
 from .litellm_rates import LITELLM_PREFIXES, litellm_rates
@@ -71,9 +75,9 @@ def _non_negative_seconds(what: str, value: Any) -> float:
     return float(value)
 
 
-def _rates_agree(a: float, b: float) -> bool:
-    """True when two per-million rates match to a hundredth of a cent."""
-    return abs(a - b) < 1e-4
+def _same_per_token(a: float, b: float) -> bool:
+    """True when two per-token rates match to a hundredth of a cent per million tokens."""
+    return abs(a - b) < 1e-10
 
 
 def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
@@ -88,24 +92,111 @@ def _no_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return out
 
 
+# The two rate blocks every model entry must hold, and the keys a block may use.
+_USD_BLOCK = "usd"
+_APWT_BLOCK = "apwt"
+_BLOCK_REQUIRED = ("per_tokens", "input", "output")
+_BLOCK_KEYS = frozenset(("per_tokens", "input", "output", "cached_input", "cache_write_input"))
+
+# The top-level rate keys of the flat format, which is no longer read.
+_FLAT_RATE_KEYS = ("input_per_million", "output_per_million",
+                   "cached_input_per_million", "cache_write_input_per_million")
+
+
+def _rate(where: str, key: str, value: Any) -> float:
+    """``value`` as a float if it is a number >= 0. A bool is not a number here."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{where}: {key} must be a number, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{where}: {key} must not be negative, got {value}")
+    return float(value)
+
+
+@dataclass(frozen=True)
+class Rates:
+    """One model's rates for one measure: each rate applies to ``per_tokens`` tokens.
+
+    ``cached_input`` and ``cache_write_input`` are resolved at parse time: a block that
+    leaves them out bills those tokens at the ``input`` rate.
+    """
+
+    per_tokens: int
+    input: float
+    output: float
+    cached_input: float
+    cache_write_input: float
+
+    @classmethod
+    def from_block(cls, model: str, block_name: str, block: Any) -> "Rates":
+        """Validate one ``usd`` or ``apwt`` block of ``model`` and resolve its defaults.
+
+        Every error names the model and the block, so the message says what to fix.
+        """
+        where = f"model '{model}': the '{block_name}' block"
+        if not isinstance(block, dict):
+            raise ValueError(f"{where} must be an object")
+        unknown = sorted(set(block) - _BLOCK_KEYS)
+        if unknown:
+            raise ValueError(f"{where} has unknown key(s) {unknown}; the allowed keys are "
+                             f"{sorted(_BLOCK_KEYS)}")
+        missing = [key for key in _BLOCK_REQUIRED if key not in block]
+        if missing:
+            raise ValueError(f"{where} is missing {missing}")
+        per_tokens = block["per_tokens"]
+        if isinstance(per_tokens, bool) or not isinstance(per_tokens, int) or per_tokens < 1:
+            raise ValueError(f"{where}: per_tokens must be a positive whole number, "
+                             f"got {per_tokens!r}")
+        input_rate = _rate(where, "input", block["input"])
+        return cls(per_tokens=per_tokens,
+                   input=input_rate,
+                   output=_rate(where, "output", block["output"]),
+                   cached_input=(_rate(where, "cached_input", block["cached_input"])
+                                 if "cached_input" in block else input_rate),
+                   cache_write_input=(_rate(where, "cache_write_input", block["cache_write_input"])
+                                      if "cache_write_input" in block else input_rate))
+
+    def amount(self, input_tokens: int, output_tokens: int, cached_input_tokens: int,
+               cache_write_input_tokens: int) -> float:
+        """One agent's tokens priced at these rates.
+
+        ``input_tokens`` is all input, cache reads and cache writes included (as LangChain
+        reports it); each part is billed at its own rate, and each term is divided by
+        ``per_tokens`` on its own.
+        """
+        cached = max(0, int(cached_input_tokens))
+        written = max(0, int(cache_write_input_tokens))
+        billable_input = max(0, int(input_tokens) - cached - written)
+        return (billable_input * self.input / self.per_tokens
+                + cached * self.cached_input / self.per_tokens
+                + written * self.cache_write_input / self.per_tokens
+                + max(0, int(output_tokens)) * self.output / self.per_tokens)
+
+    def per_token(self, rate: float) -> float:
+        """``rate`` as a price per single token, so rates written for different
+        ``per_tokens`` can be compared."""
+        return rate / self.per_tokens
+
+    def all_zero(self) -> bool:
+        return not any((self.input, self.output, self.cached_input, self.cache_write_input))
+
+    def to_dict(self) -> Dict[str, Any]:
+        """The resolved rates as JSON-safe data, under the field names, so ``Rates(**d)``
+        rebuilds them exactly."""
+        return asdict(self)
+
+
 @dataclass(frozen=True)
 class ModelSpec:
     """Everything ``build_chat_model`` and the cost accounting need about one model."""
 
     name: str
     provider: str
+    # The rates for each measure. Both blocks are required in the config.
+    usd: Rates
+    apwt: Rates
     azure_deployment: Optional[str] = None
     api_version: Optional[str] = None
     endpoint: Optional[str] = None
-
-    # USD per million tokens. Zero = free (a lie for a paid model, hence ``priced``).
-    input_per_million: float = 0.0
-    output_per_million: float = 0.0
-    # Discounted cached-input rate. None => bill cached input at the full input rate.
-    cached_input_per_million: Optional[float] = None
-    # Rate for writing input to a prompt cache (Anthropic bills a 5-minute cache write
-    # at 1.25x input). None => bill cache writes at the full input rate.
-    cache_write_input_per_million: Optional[float] = None
 
     # knob name -> allowed values the EA may set/mutate. A knob absent here is never
     # set for this model. Seeds the initial population and bounds mutations.
@@ -115,35 +206,38 @@ class ModelSpec:
 
     @property
     def priced(self) -> bool:
-        return bool(self.input_per_million or self.output_per_million)
+        """True when the ``usd`` block charges for input or output tokens."""
+        return self.usd.input > 0 or self.usd.output > 0
+
+    def rates_for(self, measure: str) -> Rates:
+        """This model's rates for ``measure``: the ``usd`` block for usd_cost, else ``apwt``."""
+        return self.usd if measure == OBJECTIVE_USD_COST else self.apwt
 
     @classmethod
     def from_entry(cls, name: str, entry: Dict[str, Any],
                    default_timeout: Optional[float]) -> "ModelSpec":
-        """Build a spec from one ``models`` entry of the config."""
-        rates = (float(entry.get("input_per_million", 0.0) or 0.0),
-                 float(entry.get("output_per_million", 0.0) or 0.0))
-        for label, rate in zip(("input_per_million", "output_per_million"), rates):
-            if rate < 0:
-                raise ValueError(f"model '{name}': {label} must not be negative (got {rate})")
+        """Build a spec from one ``models`` entry of the config.
 
-        cached = entry.get("cached_input_per_million")
-        if cached is not None and float(cached) < 0:
-            raise ValueError(f"model '{name}': cached_input_per_million must not be negative")
-        write = entry.get("cache_write_input_per_million")
-        if write is not None and float(write) < 0:
-            raise ValueError(f"model '{name}': cache_write_input_per_million must not be negative")
+        Both rate blocks are required, and the flat rate keys of the old format are
+        refused: a stale key would otherwise be ignored and the model priced at zero.
+        """
+        for key in _FLAT_RATE_KEYS:
+            if key in entry:
+                raise ValueError(f"model '{name}': '{key}' is no longer a top-level key; "
+                                 f"the rates now go in the model's 'usd' and 'apwt' blocks")
+        for block in (_USD_BLOCK, _APWT_BLOCK):
+            if block not in entry:
+                raise ValueError(f"model '{name}': missing the '{block}' block; every model "
+                                 f"defines both 'usd' and 'apwt'")
 
         return cls(
             name=name,
             provider=str(entry.get("provider", "") or ""),
+            usd=Rates.from_block(name, _USD_BLOCK, entry[_USD_BLOCK]),
+            apwt=Rates.from_block(name, _APWT_BLOCK, entry[_APWT_BLOCK]),
             azure_deployment=entry.get("azure_deployment") or None,
             api_version=entry.get("api_version") or None,
             endpoint=entry.get("endpoint") or None,
-            input_per_million=rates[0],
-            output_per_million=rates[1],
-            cached_input_per_million=None if cached is None else float(cached),
-            cache_write_input_per_million=None if write is None else float(write),
             param_space=cls._validate_param_space(name, entry.get("param_space")),
             # Optional per-model override of the run-wide request_timeout_s.
             request_timeout_s=(_positive_seconds(f"model '{name}': request_timeout_s",
@@ -376,56 +470,83 @@ class ModelConfig:
 
     # --- pricing ------------------------------------------------------------
 
-    def price_agent(self, model: str, input_tokens: int, output_tokens: int,
-                    cached_input_tokens: int = 0, cache_write_input_tokens: int = 0) -> float:
-        """USD for one agent's token usage under ``model``'s rates.
+    def measure_agent(self, model: str, measure: str, input_tokens: int, output_tokens: int,
+                      cached_input_tokens: int, cache_write_input_tokens: int) -> float:
+        """One agent's token usage under ``model``'s block for ``measure``.
 
+        ``measure`` is OBJECTIVE_USD_COST (dollars) or OBJECTIVE_APWT (B-parameter·tokens).
         ``input_tokens`` is all input, cache reads and cache writes included (as
         LangChain reports it); each part is billed at its own rate.
         """
-        spec = self.get(model)
-        cached = max(0, int(cached_input_tokens))
-        written = max(0, int(cache_write_input_tokens))
-        billable_input = max(0, int(input_tokens) - cached - written)
-        cached_rate = (spec.input_per_million if spec.cached_input_per_million is None
-                       else spec.cached_input_per_million)
-        write_rate = (spec.input_per_million if spec.cache_write_input_per_million is None
-                      else spec.cache_write_input_per_million)
-        return (billable_input * spec.input_per_million / 1_000_000.0
-                + cached * cached_rate / 1_000_000.0
-                + written * write_rate / 1_000_000.0
-                + max(0, int(output_tokens)) * spec.output_per_million / 1_000_000.0)
+        assert measure in VALID_OBJECTIVES, \
+            f"Unknown measure {measure!r}: expected one of {VALID_OBJECTIVES}."
+        return self.get(model).rates_for(measure).amount(
+            input_tokens, output_tokens, cached_input_tokens, cache_write_input_tokens)
 
     @staticmethod
     def _price_from_litellm(name: str, spec: ModelSpec) -> ModelSpec:
-        """Overlay litellm's rates onto ``spec``, keeping the config's numbers as fallback.
+        """Replace ``spec``'s ``usd`` block with litellm's rates, when litellm knows the model.
 
-        A config/litellm disagreement is warned because with objective_2 = cost_usd a
-        stale rate silently biases the Pareto front; so is a model neither prices. Each
-        model is priced once, at load, so each warning shows once per run.
+        litellm prices USD only, so the ``apwt`` block is never touched, and an Ollama model
+        (not in LITELLM_PREFIXES) is never priced from litellm. Rates are compared per token,
+        so a config written with another ``per_tokens`` does not warn. A config/litellm
+        disagreement is warned because with objective_2 = usd_cost a stale rate silently
+        biases the Pareto front; so is a model neither prices. Each model is priced once, at
+        load, so each warning shows once per run.
         """
         rates = litellm_rates(spec.provider, spec.name, spec.azure_deployment)
         if rates is None:
-            if spec.provider in LITELLM_PREFIXES and not spec.priced:
+            if spec.provider in LITELLM_PREFIXES and spec.usd.all_zero():
                 warn(f"litellm has no price for '{name}' (provider '{spec.provider}') "
                      f"and the config gives none either — it will be costed at ZERO.")
             return spec
 
         in_m, out_m, cached_m, write_m = rates
-        if spec.priced and not (_rates_agree(spec.input_per_million, in_m)
-                                and _rates_agree(spec.output_per_million, out_m)):
-            warn(f"'{name}': config says ${spec.input_per_million:.4f}/"
-                 f"${spec.output_per_million:.4f} per million but litellm says "
+        litellm_usd = Rates(per_tokens=1_000_000, input=in_m, output=out_m,
+                            cached_input=in_m if cached_m is None else cached_m,
+                            cache_write_input=in_m if write_m is None else write_m)
+        if spec.priced and not (
+                _same_per_token(spec.usd.per_token(spec.usd.input),
+                                litellm_usd.per_token(in_m))
+                and _same_per_token(spec.usd.per_token(spec.usd.output),
+                                    litellm_usd.per_token(out_m))):
+            warn(f"'{name}': config says "
+                 f"${spec.usd.per_token(spec.usd.input) * 1e6:.4f}/"
+                 f"${spec.usd.per_token(spec.usd.output) * 1e6:.4f} per million but litellm says "
                  f"${in_m:.4f}/${out_m:.4f}. Using litellm's. Update the config so "
-                 f"its fallback rates are right too.")
-        return replace(spec, input_per_million=in_m, output_per_million=out_m,
-                       cached_input_per_million=cached_m,
-                       cache_write_input_per_million=write_m)
+                 f"its usd fallback rates are right too.")
+        return replace(spec, usd=litellm_usd)
 
-    def has_priced_models(self) -> bool:
-        """True if any model-pool model carries a non-zero rate.
+    def all_rates_zero(self, measure: str) -> bool:
+        """True when every model's block for ``measure`` has all four rates at 0.
 
-        The caller uses this to guard a cost_usd objective: with nothing priced,
-        cost is constant 0.0 and NSGA-II collapses to single-objective.
+        The caller uses this to guard an objective: with every rate zero the measure is
+        constant 0.0 and NSGA-II collapses to single-objective.
         """
-        return any(spec.priced for spec in self.models.values())
+        assert measure in VALID_OBJECTIVES, \
+            f"Unknown measure {measure!r}: expected one of {VALID_OBJECTIVES}."
+        return all(spec.rates_for(measure).all_zero() for spec in self.models.values())
+
+    def rates_manifest(self) -> Dict[str, Any]:
+        """The rates each model is charged at, as JSON-safe data (the EA writes it as
+        ``model_rates.json`` when a run starts).
+
+        Each model's ``usd`` and ``apwt`` entries are the resolved ``Rates`` that
+        ``measure_agent`` uses, so ``Rates(**block).amount(...)`` gives the same figure. With
+        pricing_source "litellm" the usd rates come from litellm's price table as read at load,
+        and that table changes between litellm releases, so the installed version is recorded
+        with them. With "config" there is no such table and the version is null. Models are
+        listed in model_pool() order.
+        """
+        litellm_version = None
+        if self.pricing_source == PRICING_SOURCE_LITELLM:
+            # Raises when the metadata cannot be read: a guessed version would mislead.
+            litellm_version = importlib.metadata.version("litellm")
+        models: Dict[str, Any] = {}
+        for name in self.model_pool():
+            spec = self.get(name)
+            models[name] = {"provider": spec.provider,
+                            "usd": spec.usd.to_dict(),
+                            "apwt": spec.apwt.to_dict()}
+        return {"config_path": self.source, "pricing_source": self.pricing_source,
+                "litellm_version": litellm_version, "models": models}
