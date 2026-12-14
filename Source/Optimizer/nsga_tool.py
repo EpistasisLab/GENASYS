@@ -4,7 +4,7 @@ truncation.
 Objective direction
 -------------------
 Every public function takes the two objectives as they are measured: performance is
-maximized and objective 2 (USD cost or token count) is minimized. The direction is handled
+maximized and objective 2 (USD cost or APWT) is minimized. The direction is handled
 here, once, so callers never negate or weight their scores.
 
 The numba kernels (leading underscore) assume clean input; the public wrappers check it
@@ -75,7 +75,7 @@ def _crowding_distance_one_front(performances: npt.NDArray[np.float64],
     implies a tie on both, so tied members are identical points; one copy then gets the
     smaller distance and is dropped first by truncation, which keeps duplicates from
     crowding out distinct solutions. Exact ties are rare in practice: failed teams are
-    excluded before sorting, and ROC-AUC and cost/token counts are continuous.
+    excluded before sorting, and ROC-AUC, USD cost and APWT are continuous.
     """
     n = len(performances)
     distances = np.zeros(n, dtype=np.float64)
@@ -113,7 +113,7 @@ def non_dominated_sorting(performances: npt.ArrayLike,
 
     Args:
         performances: to maximize.
-        objective2: to minimize, as measured (USD or token count; not negated). Kept
+        objective2: to minimize, as measured (USD or APWT; not negated). Kept
             float: an int cast would truncate every cost under $1 to 0, so every
             individual would tie and the front would collapse to argmax(performance).
     """
