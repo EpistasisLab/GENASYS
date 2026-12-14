@@ -2,12 +2,21 @@
 
 The two objectives are:
   1. Median CV ROC-AUC on the dev split (to be maximized)
-  2. Cost of the team (to be minimized) -- USD when objective_2 is set to "cost_usd",
-     otherwise the raw token count.
+  2. The team's cost (to be minimized), whichever objective_2 names: USD (each agent priced
+     at its model's usd rates) for "usd_cost", or APWT (each agent's tokens weighted by its
+     model's apwt rates) for "apwt".
 
 Variation operators (``reproduction.py``):
   1. Mutation: randomly alter an agent's parameters, or the team's roster
   2. Crossover: swap entire agents between two parents to create an offspring team
+
+A run evaluates ``pop_size * (gens + 1)`` distinct team configurations (its size is printed when
+it starts), starting from an empty archive. Each generation's offspring batch is filled with configurations the run has
+not evaluated (``reproduction.py``). Each slot's operator and parents are drawn before the batch
+starts; the slot retries variation on those parents, and takes a random draw only when every try
+repeats a configuration. Every configuration the run evaluates is therefore new. The schedule and the
+files that record it are named in ``generation_summary.py`` and checked by the tests' run audit
+(``Tests/run_audit.py``).
 
 The startup checks are in ``preflight.py``.
 """
@@ -20,6 +29,7 @@ import os
 import sys
 from typing import Callable, List, Tuple, Dict, Any, Optional
 import time
+import json
 import uuid
 import numpy.typing as npt
 
@@ -29,9 +39,9 @@ from ..Factories.base_factory import AgentFactory
 from ..Factories.factory_set import split_factories
 from ..Team_Builder.topology import build_topology_rules
 from ..Models.model_config import ModelConfig
-from ..Team_Builder.team import Team
-from .reproduction import Reproduction
-from .archive import Archive, SeenArchive
+from ..Team_Builder.team import RANDOM_FALLBACK, Team
+from .reproduction import BatchStats, Reproduction
+from .archive import Archive
 from ..Models.credentials import require_credentials
 from ..Models.resources import ResourceAllocator, detect_resource_count
 from ..Utils.log import warn
@@ -46,23 +56,31 @@ from ..Knowledge.knowledge_graph import KnowledgeGraph
 from ..Knowledge.retriever import Retriever
 from ..Knowledge.semantic_matcher import SemanticMatcher
 from ..Team_Builder.graph import ModelBuilder, TeamGraphBuilder
-from .objectives import OBJECTIVE_COST_USD, VALID_OBJECTIVES
+from .objectives import OBJECTIVE_USD_COST, VALID_OBJECTIVES
 from . import nsga_tool, preflight
 from .backend import RayBackend
 from .worker import RunContext, build_tools, store_dir
-from ..Reporting.plots import plot_front
 from ..Reporting.animations import ALL_FRONT_DIR, VISUALS_DIR, save_generation_frames
-from ..Reporting.generation_summary import (GenerationMember, GenerationSummary, Quartiles,
-                                            append_generation_members,
-                                            append_generation_summary, print_generation_summary)
+from ..Reporting.generation_summary import (ARCHIVE_JSON, MODEL_RATES, OFFSPRING_ACCOUNTING,
+                                            RUN_STATUS, GenerationMember, GenerationSummary,
+                                            Quartiles, append_generation_members,
+                                            append_generation_summary,
+                                            append_offspring_accounting,
+                                            print_generation_summary)
 from ..Reporting.holdout import (HOLDOUT_RESULTS, HoldoutResult, print_holdout_summary,
                                  write_holdout_results)
+from ..Reporting.archive_fronts import (ALL_FRONT_TITLE, ARCHIVE_FRONTS, front_zero_ids,
+                                       plot_archive_fronts, read_archive_fronts,
+                                       write_archive_fronts)
+
 
 @typechecked
 class EA:
     def __init__(self,
                  seed: int,
+                 scoring_seed: int,
                  pop_size: int,
+                 gens: int,
                  factories: List[AgentFactory],
                  task_name: str,
                  target_column: str,
@@ -89,18 +107,35 @@ class EA:
                  num_ctx: Optional[int] = None,
                  azure_deployment: Optional[str] = None,
                  api_version: Optional[str] = None,
-                 archive_list: Optional[List[str]] = None,
                  build_model: Optional[ModelBuilder] = None,
-                 stagger_seconds: float = 5.0) -> None:
+                 stagger_seconds: float = 5.0,
+                 max_variation_proposals: int = 100,
+                 max_fallback_draws: Optional[int] = None) -> None:
         """
         Main class for the evolutionary algorithm.
 
         Parameters:
 
         seed: int
-            Seed to initialize the random number generator.
+            Seed of the search: the EA's random number generator (parent selection,
+            variation, survivor ties). Nothing that scores a team uses it.
+        scoring_seed: int
+            Seed of the scoring: the CV fold assignment and XGBoost's random state, for
+            every team and every run. Kept apart from ``seed`` so that every arm and run
+            scores on the same folds while each run searches with its own seed.
         pop_size: int
             Population size.
+        gens: int
+            Offspring generations after the initial batch of ``pop_size`` random teams. The run
+            evaluates ``pop_size * (gens + 1)`` distinct configurations, printed at the start;
+            ``gens == 0`` is random search. The run starts with an empty archive, and every
+            offspring batch is filled with configurations it has not evaluated before
+            (reproduction.py).
+        max_variation_proposals: int
+            Maximum variation proposals per offspring slot, counting the first, before the slot
+            falls back to a random draw.
+        max_fallback_draws: Optional[int]
+            Maximum number of random draws per slot after variation gives up. None means ``100 * pop_size``.
         factories: List[AgentFactory]
             Every agent factory this run can field: at most one SupervisorFactory
             (leads teams with workers), at most one SingleAgentFactory (fills the
@@ -171,27 +206,19 @@ class EA:
             holds out the same patients and the two runs stay comparable.
         model_config_path: Optional[str]
             Path to the model_config.json describing each model's provider,
-            capabilities and per-million-token rates. Required: a missing file
+            capabilities and rates (a usd and an apwt block per model). Required: a missing file
             fails rather than pricing every model at zero.
         objective_2: str
-            What NSGA-II minimizes alongside performance: "cost_usd" (each agent
-            priced at its own model's rates) or "token_count" (raw tokens). See
-            ``objectives.py``. Required: the two produce different fronts.
+            What NSGA-II minimizes alongside performance: "usd_cost" (each agent
+            priced at its own model's usd rates) or "apwt" (each agent's tokens weighted
+            by its model's apwt rates). See ``objectives.py``. Required: the two produce
+            different fronts.
         azure_deployment: Optional[str]
             Default Azure deployment name for models with no config entry.
         api_version: Optional[str]
             Default Azure API version for models with no config entry.
         cv_folds: int
             Stratified folds used to score each pipeline within the dev split.
-        archive_list: Optional[List[str]]
-            Paths to archive.json files written by *other* runs/replicates. Any
-            agent team already evaluated in one of them has its stored scores
-            replayed instead of being re-evaluated here, so sequential replicates
-            never pay to measure the same team twice. This includes the initial
-            population, which may therefore start with teams first seen elsewhere.
-            The replayed teams are archived into this run's own archive.json too, so
-            each run stays self-contained and a later replicate need only point at
-            the prior runs' archives. Omit (or pass an empty list) to disable.
         build_model: Optional[ModelBuilder]
             Builds each agent's chat model from its blueprint; ``build_chat_model``
             by default. Replaced in tests; a replacement must pickle, as it is sent to
@@ -211,8 +238,19 @@ class EA:
         assert 0.0 < holdout_fraction < 1.0, f"Holdout fraction must be strictly between 0 and 1: {holdout_fraction}."
         assert cv_folds >= 2, f"Cross-validation needs at least 2 folds: {cv_folds}."
         assert stagger_seconds >= 0.0, f"stagger_seconds must be non-negative: {stagger_seconds}."
+        assert max_variation_proposals >= 1, (
+            f"max_variation_proposals must be at least 1: {max_variation_proposals}.")
+        assert max_fallback_draws is None or max_fallback_draws >= 0, (
+            f"max_fallback_draws cannot be negative: {max_fallback_draws}.")
+
+        # The run's size comes first: the task, catalog, models and Ray are all set up after
+        # it, so a user can cancel before anything is spent.
+        assert gens >= 0, f"--gens cannot be negative: {gens}."
+        self.expected_evaluations = pop_size * (gens + 1)
+        print(self.run_size_message(pop_size, gens, eval_cnt), flush=True)
 
         self.seed = seed
+        self.scoring_seed = scoring_seed
         self.pop_size = pop_size
         self.cores = cores
         self.save_directory = save_directory
@@ -240,6 +278,19 @@ class EA:
                                                         self.task.get_holdout_dataframe()]))
         # Everything this run writes goes under {save_directory}/runs/{task_name}.
         self.run_dir = os.path.join(save_directory, "runs", task_name)
+        # The run must start from nothing, in a folder no earlier run used. Checked before any
+        # model is set up.
+        self.check_fresh_run_dir(self.run_dir)
+        # The generations after the initial batch. Fixed for the run, so evolve() takes none.
+        self.gens: int = gens
+        # Digits generation numbers are zero-padded to in the GIF frame names, so the files sort
+        # in generation order. Random search has no generations, so one digit does.
+        self.gen_width: int = len(str(max(self.gens - 1, 0)))
+        self.max_variation_proposals = int(max_variation_proposals)
+        self.max_fallback_draws = (int(max_fallback_draws) if max_fallback_draws is not None
+                                   else 100 * pop_size)
+        # Why the run is not complete (an unfillable slot), None while nothing has gone wrong.
+        self.run_reason: Optional[str] = None
         # The run's tools, built here for the probes and for check_models. Each worker
         # process builds its own from the same recipes (worker.py).
         matcher, retriever, kg = build_tools(make_matcher, make_retriever, make_kg,
@@ -268,12 +319,12 @@ class EA:
         if self.objective_2 not in VALID_OBJECTIVES:
             raise ValueError(
                 f"objective_2 must be one of {VALID_OBJECTIVES}, got '{self.objective_2}'")
-        # With cost_usd but nothing priced, objective 2 is constant 0.0 and NSGA-II
-        # collapses to single-objective.
-        if self.objective_2 == OBJECTIVE_COST_USD and not self.model_config.has_priced_models():
-            warn("objective_2 is 'cost_usd' but no model in the model pool has a "
-                 "non-zero rate. Objective 2 will be constant 0.0 and NSGA-II "
-                 "collapses to single-objective. Fill in the pricing.")
+        # With every rate of the run's objective at zero, objective 2 is constant 0.0 and
+        # NSGA-II collapses to single-objective.
+        if self.model_config.all_rates_zero(self.objective_2):
+            warn(f"objective_2 is '{self.objective_2}' but every model in the model pool has "
+                 f"zero rates for it. Objective 2 will be constant 0.0 and NSGA-II collapses "
+                 f"to single-objective. Fill in those rates in model_config.json.")
         # Offline, before anything is spent: every param_space knob must be one its
         # model's client recognizes. Whether the API accepts the values is check_models.
         check_param_names(self.model_config)
@@ -304,31 +355,15 @@ class EA:
         # the population of pipelines to be evolved
         self.population: List[Team] = []
 
-        # The archive of every unique team genome evaluated this run. It dedups
-        # by genome, hands each new team a sequential integer id (which is what
-        # offspring lineage is recorded against), and stores the full evaluation
-        # record so a re-created genome need never be re-evaluated.
+        # The archive of every genome evaluated this run. It hands each new team a sequential
+        # integer id (which is what offspring lineage is recorded against) and stores the full
+        # evaluation record. Every team is evaluated once, so nothing is evaluated twice.
         self.archive: Archive = Archive(recursion_limit=self.recursion_limit,
                                         model_call_limit=self.model_call_limit)
-
-        # Read-only history from other runs: teams these replicates already
-        # evaluated are replayed rather than re-evaluated here (see collect_
-        # teams_to_evaluate).
-        archive_list = archive_list or []
-        self.seen_archive: SeenArchive = SeenArchive.from_paths(
-            archive_list, recursion_limit=self.recursion_limit,
-            model_call_limit=self.model_call_limit)
-        if len(self.seen_archive):
-            print(f"Loaded {len(self.seen_archive)} previously-evaluated teams from "
-                  f"{len(archive_list)} external archive(s); matching candidates will "
-                  f"be replayed instead of re-evaluated.", flush=True)
 
         # current generation index (-1 = initial population, 0 = first round of
         # selection and offspring); used to namespace per-run history files.
         self.current_gen: int = -1
-        # Digits generation numbers are zero-padded to in the GIF frame names, so the
-        # files sort in generation order; evolve() sets it from the last generation index.
-        self.gen_width: int = 1
 
         # Filled by self.evaluation() so the caller can report timings without
         # threading them back through the return value: the whole call's wall
@@ -337,21 +372,8 @@ class EA:
         self.last_team_seconds: List[float] = []
         # Filled by evaluation: the most attempts in flight at once during the last batch.
         self.last_peak_in_flight: int = 0
-        # Filled by collect_teams_to_evaluate: how many of the last batch were
-        # replayed from this run's archive and from external archives.
-        self.last_replayed_run: int = 0
-        self.last_replayed_external: int = 0
 
-        # Every plot, GIF and the generation CSV go under the run folder; the plots
-        # and GIFs under its Visuals/ folder.
-        self.front_png_dir = os.path.join(self.run_dir, VISUALS_DIR, ALL_FRONT_DIR)
-        self.generation_csv = os.path.join(self.run_dir, "generation_summary.csv")
-        # Each generation's candidates by archive id: origin, parents, front, outcome.
-        self.members_csv = os.path.join(self.run_dir, "generation_members.csv")
-        # Every genome evaluated so far, rewritten after each generation.
-        self.archive_path = os.path.join(self.run_dir, "archive.json")
-        # The final population's Pareto front scored on the holdout, written once at the end.
-        self.holdout_path = os.path.join(self.run_dir, HOLDOUT_RESULTS)
+        self._set_run_paths()
 
         # Azure resources (R1_.., R2_.. in the env) to spread evaluations across;
         # a gap in the numbering raises. ModelConfig above has already loaded .env.
@@ -394,10 +416,32 @@ class EA:
         self.run_context = RunContext(
             run_key=uuid.uuid4().hex, run_dir=self.run_dir, task=self.task,
             catalog=self.catalog, factories=self.factories, model_config=self.model_config,
-            cv_folds=cv_folds, seed=seed, make_matcher=make_matcher,
+            cv_folds=cv_folds, scoring_seed=scoring_seed, make_matcher=make_matcher,
             make_retriever=make_retriever, make_kg=make_kg, build_model=build_model)
         self.backend = RayBackend(self.run_context)
         print(flush=True)
+
+    def _set_run_paths(self) -> None:
+        """Every file this run writes, under ``self.run_dir``. Set once by __init__."""
+        # Every plot, GIF and the generation CSV go under the run folder; the plots
+        # and GIFs under its Visuals/ folder.
+        self.front_png_dir = os.path.join(self.run_dir, VISUALS_DIR, ALL_FRONT_DIR)
+        self.generation_csv = os.path.join(self.run_dir, "generation_summary.csv")
+        # Each generation's candidates by archive id: origin, parents, front, outcome.
+        self.members_csv = os.path.join(self.run_dir, "generation_members.csv")
+        # Every genome evaluated so far, rewritten after each generation.
+        self.archive_path = os.path.join(self.run_dir, ARCHIVE_JSON)
+        # The rates each model is charged at, written once when the run starts.
+        self.model_rates_path = os.path.join(self.run_dir, MODEL_RATES)
+        # Front zero of the whole archive, scored on the holdout, written once at the end.
+        self.holdout_path = os.path.join(self.run_dir, HOLDOUT_RESULTS)
+        # The run's status, written when it starts and as it goes.
+        self.run_status_path = os.path.join(self.run_dir, RUN_STATUS)
+        # One row per generation: the batch's counts.
+        self.accounting_path = os.path.join(self.run_dir, OFFSPRING_ACCOUNTING)
+        # Every archive entry with its front rank under each objective (archive_fronts.py).
+        # Front zero of it is the run's frozen front, which the holdout scores.
+        self.archive_fronts_path = os.path.join(self.run_dir, ARCHIVE_FRONTS)
 
     def check_models(self, models: List[str]) -> None:
         """The live hello-world check of ``models`` (``preflight.check_models``), with the
@@ -425,38 +469,84 @@ class EA:
         print(f"  split manifest      : {path}", flush=True)
         print(f"{'=' * 80}\n", flush=True)
 
+    def log_model_rates(self) -> None:
+        """Write the rates each model is charged at to ``model_rates.json``.
+
+        Called once, at the start of ``evolve``, so a run's costs can be re-derived from its
+        folder even after litellm's price table has changed. Written through a temporary file,
+        then renamed, so a crash mid-write leaves no truncated file. Not caught: a run that
+        cannot record its rates does not start.
+        """
+        self._write_json(self.model_rates_path, self.model_config.rates_manifest())
+        print(f"  model rates         : {self.model_rates_path}", flush=True)
+
     # -------------------------------- evolver -----------------------------------------
 
-    def evolve(self, gens: int) -> None:
+    def evolve(self, run_holdout: bool = False) -> None:
         """
-        Evolve the population of teams for a given number of generations.
+        Evolve the population of teams for the ``gens`` generations the run was given.
 
-        NSGA-II algorithm:
+        NSGA-II algorithm, with every offspring batch filled with configurations the run has
+        not evaluated (reproduction.py):
             1. Initialize and evaluate the population (generation -1).
-            2. For generations 0 .. gens-1:
-                a. Select parents.
-                b. Generate offspring through crossover and mutation,
-                   dropping duplicates of each other or of the population.
-                c. Evaluate offspring (replaying any genome already measured).
+            2. For generations 0 .. gens-1 (``self.gens``, from ``--gens``):
+                a. Draw each slot's operator and parents once, then fill the offspring batch:
+                   ``pop_size`` configurations new to the run. A slot retries variation on its
+                   own parents; a slot whose tries all repeat a configuration takes a random draw.
+                b. Evaluate the offspring. Each is new by construction.
+                c. Record the batch's counts in offspring_accounting.csv.
                 d. Select survivors from the current population and offspring.
                 e. Save the archive.
-                f. Report the generation (members rows, GIF frames, summary).
-            3. Plot every team the run evaluated (``all_front.png``).
-            4. Score the final population's Pareto front on the holdout.
+                f. Report the generation (members rows, GIF frames, summary), then rewrite
+                   run_status.json.
+            3. Write ``archive_fronts.csv``: one row per archive entry, with its front rank under
+               each objective. Its front zero is the run's frozen front. Then plot every team the
+               run evaluated (``all_front.png``) from that file.
+            4. Score front zero of the whole archive on the holdout, only if ``run_holdout``.
+               Otherwise that front is scored offline from ``archive_fronts.csv``.
+
+        ``run_status.json`` is written as incomplete when the run starts and again as it
+        goes, and at the end says whether the run completed. An exception is recorded in it
+        before it propagates.
 
         Args:
-            gens: Number of generations to evolve the population.
+            run_holdout: Score the holdout once the search is over. Off by default, so the
+                holdout is only touched by a run that asks for it.
         """
-
-        assert gens > 0, f"Number of generations must be greater than 0: {gens}."
-
-        # Pad generation numbers to the last index: gens=10 -> gen0..gen9,
-        # gens=100 -> gen00..gen99.
-        self.gen_width = len(str(gens - 1))
-
-        # step 0: split the data before running, and record it.
+        # step 0: split the data before running, and record it, with the rates the models are
+        # charged at.
         self.log_data_split()
+        self.log_model_rates()
 
+        # The run is recorded as incomplete from its start, so a run that stops early is
+        # recognizable from its folder alone.
+        self.run_reason = None
+        self._write_run_status(complete=False)
+
+        try:
+            self._search()
+            # step 4: the search is over, so the holdout is finally used, once. Off unless asked.
+            if run_holdout:
+                self.holdout_evaluation()
+            else:
+                print("Holdout scoring skipped (run_holdout=False); score archive_fronts.csv "
+                      "offline.", flush=True)
+        except BaseException as exc:
+            # The status must still say why the run did not finish. Best effort: a failed
+            # write must not hide the error that stopped the run.
+            self.run_reason = "; ".join(r for r in (self.run_reason, repr(exc)) if r)
+            try:
+                self._write_run_status(complete=False)
+            except Exception as status_exc:
+                print(f"[reporting] run_status.json failed: {status_exc!r}", flush=True)
+            raise
+
+        self._write_run_status(complete=self._is_complete())
+        return
+
+    def _search(self) -> None:
+        """The population's initialization and the generation loop, then the archive's front.
+        Holdout scoring is left to evolve()."""
         # step 1: initialize the population. It saves the archive before the check
         # below, so a run whose initial teams all failed still keeps what it paid for.
         self.initialize_population()
@@ -464,44 +554,24 @@ class EA:
             "Every initial team failed; there is nothing to evolve. Check the evaluation "
             "logs before rerunning.")
 
-        # step 2: evolve for gens generations (0 .. gens-1)
-        print(f"Starting evolution for {gens} generations...", flush=True)
-        for gen in range(gens):
+        # step 2: evolve for self.gens generations (0 .. gens-1)
+        print(f"Starting evolution for {self.gens} generations...", flush=True)
+        for gen in range(self.gens):
             # Generation -1 is the initial population; generation 0 is the first
             # round of offspring.
             self.current_gen = gen
-            print(f"Generation {gen} ({gen + 1}/{gens})", flush=True)
+            print(f"Generation {gen} ({gen + 1}/{self.gens})", flush=True)
             gen_start = time.time()
 
-            # step 2a: decide the variation order and select parents
-            time_start = time.time()
-            order, parent_cnt = self.reproduction.variation_order(self.rng, self.pop_size)
-            parent_ids = self.parent_selection(parent_cnt)
-            parent_seconds = time.time() - time_start
-
-            # step 2b: generate offspring through crossover and mutation.
-            # Every population member is archived, so each resolves to the id
-            # produce_offspring stamps on its offspring as lineage.
-            time_start = time.time()
-            population_ids = [self.archive.get_id(team) for team in self.population]
-            offspring = self.reproduction.produce_offspring(
-                rng=self.rng,
-                offspring_cnt=self.pop_size,
-                population=self.population,
-                parent_ids=parent_ids,
-                order=order,
-                population_ids=population_ids,
-                generation=gen)
-            offspring = self.deduplicate_offspring(offspring)
-            offspring_seconds = time.time() - time_start
-
-            # step 2c: evaluate offspring. A genome measured earlier this run or in an
-            # external archive has its record replayed instead.
-            teams_to_evaluate = self.collect_teams_to_evaluate(offspring)
-            self.evaluation(teams_to_evaluate)
-
-            # Archive after evaluation so every record is complete.
-            self._record_teams(offspring)
+            # steps 2a and 2b: draw the slots' operators and parents, fill the batch with new
+            # configurations, then evaluate it. Every offspring is new by construction, and
+            # evaluation asserts it.
+            offspring, stats, stage_times = self._breed(gen)
+            self.evaluation(offspring)
+            # step 2c: record the batch's counts in offspring_accounting.csv.
+            append_offspring_accounting(self.accounting_path, gen, stats,
+                                        evaluated=len(offspring),
+                                        failed=self._count_failed(offspring))
 
             # Every candidate this generation, failures included, before truncation.
             candidates = self.population + offspring
@@ -511,7 +581,7 @@ class EA:
             time_start = time.time()
             self.population = self.survival_selection(
                 self.population + self.exclude_failed_teams(offspring))
-            survival_seconds = time.time() - time_start
+            stage_times["survival"] = time.time() - time_start
 
             # step 2e: save the archive, so a crash loses at most this generation. Saved
             # before the report, so every id in the members rows is in archive.json.
@@ -520,17 +590,119 @@ class EA:
             # step 2f: report the generation (members rows, GIF frames, summary)
             self.report_generation(generation=gen,
                                    gen_seconds=time.time() - gen_start,
-                                   stage_times={"parent selection": parent_seconds,
-                                                "offspring": offspring_seconds,
-                                                "survival": survival_seconds},
+                                   stage_times=stage_times,
                                    candidates=candidates)
+            self._write_run_status(complete=False)
 
-        # step 3: one front over every team the run evaluated, across all generations
+        # step 3: the archive's rows, with each team's front rank under each objective, are
+        # written before anything is scored. The whole-archive plot is drawn from those rows.
+        self._write_archive_fronts()
         self._save_archive_front()
 
-        # step 4: the search is over, so the holdout is finally used, once
-        self.holdout_evaluation()
-        return
+    def _breed(self, gen: int) -> Tuple[List[Team], BatchStats, Dict[str, float]]:
+        """Steps 2a and 2b: the next batch of ``pop_size`` offspring, each a configuration this
+        run has not evaluated (reproduction.py).
+
+        The operator and parents of every slot are drawn once, before the batch starts: one
+        operator per slot, then the parents for all slots, in slot order. A slot keeps its
+        operator and parents for every variation try, so a try that repeats a configuration is
+        retried on the same parents, and only the variation is redrawn. A slot that variation
+        cannot fill is drawn at random with the common sampler, labelled ``RANDOM_FALLBACK``; its
+        pre-drawn parents go unused. The batch is always aimed at ``pop_size``, even when failures
+        have shrunk the population. If a slot stays empty, the run's reason is recorded and the
+        batch goes on short.
+        """
+        population_ids = [self.archive.get_id(team) for team in self.population]
+
+        # Step 2a: every slot's operator and parents, drawn before any try. Parent ids come back
+        # in slot order and are cut into one list per slot.
+        time_start = time.time()
+        order, parent_cnt = self.reproduction.variation_order(self.rng, self.pop_size)
+        parent_ids = self.parent_selection(parent_cnt)
+        slot_parents = self.reproduction.split_parents(order, parent_ids)
+        assert len(slot_parents) == self.pop_size, (
+            f"{len(slot_parents)} slots were drawn for a batch of {self.pop_size}.")
+        parent_seconds = time.time() - time_start
+
+        def vary(slot: int) -> Team:
+            # One try for ``slot``: its operator and parents are fixed, only the variation is redrawn.
+            return self.reproduction.propose_offspring(
+                rng=self.rng, population=self.population, population_ids=population_ids,
+                parent_ids=slot_parents[slot], op=order[slot], generation=gen)
+
+        def draw_random() -> Team:
+            return self.reproduction.generate_random_team(
+                rng=self.rng, generation=gen, variation=RANDOM_FALLBACK)
+
+        # Every archived configuration counts as seen: the population, and everything this run
+        # evaluated before, including members that have since been cut.
+        population_keys = {self.archive.key(team) for team in self.population}
+        archive_keys = {record.key for record in self.archive.records()}
+
+        # Step 2b's input: fill the batch slot by slot (reproduction.py).
+        time_start = time.time()
+        offspring, stats = self.reproduction.fill_offspring_batch(
+            batch_size=self.pop_size, vary=vary, draw_random=draw_random,
+            key=self.archive.key, population_keys=population_keys, archive_keys=archive_keys,
+            max_variation_proposals=self.max_variation_proposals,
+            max_fallback_draws=self.max_fallback_draws)
+        offspring_seconds = time.time() - time_start
+
+        if stats.unfilled_slots:
+            self._note_reason(
+                f"gen {gen}: {stats.unfilled_slots} slots unfilled after "
+                f"{self.max_variation_proposals} proposals and {self.max_fallback_draws} "
+                f"fallback draws")
+        return offspring, stats, {"parent selection": parent_seconds,
+                                  "offspring": offspring_seconds}
+
+    def _note_reason(self, reason: str) -> None:
+        """Add ``reason`` to the run's reason, which run_status.json records as incomplete."""
+        print(f"  [run] {reason}", flush=True)
+        self.run_reason = "; ".join(r for r in (self.run_reason, reason) if r)
+
+    def _count_failed(self, teams: List[Team]) -> int:
+        """How many of ``teams`` failed: median performance 0, as in viable_positions."""
+        return len(teams) - len(self.viable_positions(teams))
+
+    def _n_distinct_evaluated(self) -> int:
+        """Distinct team configurations this run has evaluated (archive entries with a record)."""
+        return sum(1 for record in self.archive.records() if record.is_evaluated())
+
+    def _is_complete(self) -> bool:
+        """Whether the run reached its end with nothing unfilled and exactly
+        ``expected_evaluations`` distinct configurations evaluated."""
+        return (self.run_reason is None
+                and self._n_distinct_evaluated() == self.expected_evaluations)
+
+    def _write_run_status(self, complete: bool) -> None:
+        """Write run_status.json with this run's settings, its distinct evaluations so far, and
+        the status. Raises if it cannot be written: a run that cannot record its status should
+        say so rather than run on."""
+        self._write_json(self.run_status_path, {
+            "seed": self.seed,
+            "scoring_seed": self.scoring_seed,
+            "split_seed": self.split_seed,
+            "pop_size": self.pop_size,
+            "expected_evaluations": self.expected_evaluations,
+            "gens": self.gens,
+            "eval_cnt": self.eval_cnt,
+            "max_variation_proposals": self.max_variation_proposals,
+            "max_fallback_draws": self.max_fallback_draws,
+            "complete": bool(complete),
+            "reason": self.run_reason,
+            "n_distinct_evaluated": self._n_distinct_evaluated(),
+        })
+
+    def _write_archive_fronts(self) -> None:
+        """Write ``archive_fronts.csv``: one row per archive entry, with its lineage, medians and
+        front rank under each objective (archive_fronts.py). Its front zero is the run's frozen
+        front. Not caught: the holdout and the offline scoring both read this file, so a run
+        without it has nothing to score."""
+        path = write_archive_fronts(self.run_dir)
+        front = front_zero_ids(read_archive_fronts(path), self.objective_2)
+        print(f"  Saved archive fronts to {path}: front zero under {self.objective_2} has "
+              f"{len(front)} teams.", flush=True)
 
     def initialize_population(self) -> None:
         """
@@ -560,14 +732,14 @@ class EA:
         if attempts > self.pop_size:
             print(f"  Drew {attempts} random teams to get {self.pop_size} distinct ones.", flush=True)
 
-        # evaluate the initialized population. Any genome an external archive
-        # already measured (collect_teams_to_evaluate) has its record replayed.
+        # evaluate the initialized population. Every team is new: the archive is empty.
         full_population = self.population
-        teams_to_evaluate = self.collect_teams_to_evaluate(full_population)
-        self.evaluation(teams_to_evaluate)
-
-        # Record every genome from the initial population
-        self._record_teams(full_population)
+        self.evaluation(full_population)
+        # The initial batch's row of the accounting: nothing was proposed, so only what was
+        # evaluated and how many of those failed is filled in.
+        append_offspring_accounting(self.accounting_path, -1, BatchStats(),
+                                    evaluated=len(full_population),
+                                    failed=self._count_failed(full_population))
 
         # Only pipelines not failed are carried forward
         self.population = self.exclude_failed_teams(full_population)
@@ -583,7 +755,11 @@ class EA:
         return
 
     def holdout_evaluation(self) -> List[HoldoutResult]:
-        """Score the final population's Pareto front on the holdout, once, after evolution.
+        """Score front zero of the whole archive on the holdout, once, after evolution.
+
+        The teams are the front-zero rows of ``archive_fronts.csv`` under this run's objective,
+        each scored from its archive record, not from the final population: a team that
+        survival selection cut is still on the archive's front, and it is scored.
 
         No LLM is called. Each front team's median-evaluation features
         (``Team.get_median_features``) are encoded on dev and on the holdout, both
@@ -597,14 +773,16 @@ class EA:
         team's archive id and raised. The archive is saved before this runs.
         """
         dev, holdout = self.task.get_dataframe(), self.task.get_holdout_dataframe()
-        teams, plot = self._front_plot_data(self.population)
-        assert plot["front"].size, "the final population has no viable team to score"
-        print(f"Scoring the {plot['front'].size}-team Pareto front on the holdout...",
-              flush=True)
+        rows = read_archive_fronts(self.archive_fronts_path)
+        median = {row.id: getattr(row, f"median_{self.objective_2}") for row in rows}
+        ids = sorted(front_zero_ids(rows, self.objective_2), key=lambda team_id: median[team_id])
+        assert ids, "the archive has no viable team to score"
+        records = {record.id: record.team for record in self.archive.records()}
+        print(f"Scoring the {len(ids)}-team archive front on the holdout...", flush=True)
 
         results: List[HoldoutResult] = []
-        for i in plot["front"]:
-            team, team_id = teams[i], plot["ids"][i]
+        for team_id in ids:
+            team = records[team_id]
             features = team.get_median_features()
             try:
                 names = [record["feature_name"] for record in features]
@@ -612,7 +790,8 @@ class EA:
                                                 fit_df=dev)
                 holdout_frame = build_feature_frame(holdout, names, self.catalog,
                                                     self.target_column, fit_df=dev)
-                score = score_holdout(dev_frame, holdout_frame, self.target_column, self.seed)
+                score = score_holdout(dev_frame, holdout_frame, self.target_column,
+                                      self.scoring_seed)
             except Exception as exc:
                 print(f"  [holdout] team {team_id} failed: {type(exc).__name__}: {exc}",
                       flush=True)
@@ -621,13 +800,15 @@ class EA:
                                          evaluation=team.median_evaluation(),
                                          median_roc_auc=team.get_median_performance(),
                                          median_token_count=team.get_median_token_count(),
-                                         median_cost_usd=team.get_median_cost(),
+                                         median_usd_cost=team.get_median_usd_cost(),
+                                         median_apwt=team.get_median_apwt(),
                                          dev_metrics=team.get_median_metrics(),
                                          features=features,
                                          score=score))
 
         write_holdout_results(self.holdout_path, task_name=self.task_name,
                               objective_2=self.objective_2, seed=self.seed,
+                              scoring_seed=self.scoring_seed,
                               n_dev_rows=len(dev), n_holdout_rows=len(holdout),
                               results=results)
         print_holdout_summary(results, objective_2=self.objective_2,
@@ -641,11 +822,11 @@ class EA:
 
         The median across the team's evaluations, matching the median performance
         NSGA-II ranks on, so both objectives describe its typical run. USD when the
-        run optimizes cost, otherwise the token count.
+        run optimizes usd_cost, APWT when it optimizes apwt.
         """
-        if self.objective_2 == OBJECTIVE_COST_USD:
-            return float(team.get_median_cost())
-        return float(team.get_median_token_count())
+        if self.objective_2 == OBJECTIVE_USD_COST:
+            return float(team.get_median_usd_cost())
+        return float(team.get_median_apwt())
 
     def objective_2_values(self, teams: List[Team]) -> List[float]:
         return [self.objective_2_of(team) for team in teams]
@@ -698,41 +879,6 @@ class EA:
             parent_ids.append(nsga_tool.nds_tournament(ranks, distances, int(t1), int(t2)))
         return parent_ids
 
-    def deduplicate_offspring(self, offspring: List[Team]) -> List[Team]:
-        """``offspring`` without teams whose genome is already in this generation.
-
-        A genome is dropped when it is a clone in the offspring set or ``self.population``:
-        keeping it would spend an evaluation (or a replay) and let one genome take two survival
-        slots. The first offspring of each clone is kept. The batch may shrink and is not refilled;
-        the population is carried forward alongside it, so survival selection always has candidates.
-
-        A genome archived earlier in the run but no longer in the population is
-        kept; collect_teams_to_evaluate replays its record.
-        """
-        population_keys = {self.archive.key(team) for team in self.population}
-        # Initialization draws distinct teams, this dedups offspring against the
-        # population, and survival keeps a subset of the two: a repeat means one broke.
-        assert len(population_keys) == len(self.population), (
-            "Population holds a duplicated genome; it should be distinct by construction.")
-        seen = set(population_keys)
-        unique: List[Team] = []
-        in_batch = in_population = 0
-        for team in offspring:
-            key = self.archive.key(team)
-            if key in seen:
-                if key in population_keys:
-                    in_population += 1
-                else:
-                    in_batch += 1
-                continue
-            seen.add(key)
-            unique.append(team)
-        if in_batch or in_population:
-            print(f"  [offspring] dropped {in_batch + in_population} duplicate offspring "
-                  f"({in_batch} within the batch, {in_population} already in the population); "
-                  f"{len(unique)}/{len(offspring)} remain.", flush=True)
-        return unique
-
     def survival_selection(self, candidates: List[Team]) -> List[Team]:
         """The next population: up to ``pop_size`` of ``candidates`` by NSGA-II.
 
@@ -745,8 +891,8 @@ class EA:
             "Candidates hold a failed team; exclude failures before survival selection.")
         keys = {self.archive.key(team) for team in candidates}
         assert len(keys) == len(candidates), (
-            "Candidates hold a duplicated genome; offspring are deduplicated against "
-            "the population before survival selection.")
+            "Candidates hold a duplicated genome; batch filling keeps every offspring new "
+            "to the population and the archive.")
 
         if len(candidates) <= self.pop_size:
             if len(candidates) < self.pop_size:
@@ -773,20 +919,22 @@ class EA:
         most ``cores`` attempts are in flight. Each is pinned to one Azure resource (resource 1
         when none are configured), so no two in flight share a (resource, model) deployment's
         token quota, and launches are at least ``stagger_seconds`` apart. A team's record is
-        attached once its last attempt lands. ``teams`` must all be new genomes
-        (``collect_teams_to_evaluate``).
+        attached once its last attempt lands. ``teams`` must all be configurations the run has
+        not evaluated before: the batch fill and the initial population guarantee it, and this
+        method checks it.
 
         ``ProviderAbort`` (too many evaluations in a row lost to the provider) cancels the
-        attempts still running and saves the archive, so every team finished so far can be
-        replayed by a rerun through ``archive_list``, then re-raises. A team not yet finished
-        is saved without results and is evaluated again on a rerun. Any other error cancels
-        the attempts still running and propagates: it is a bug, and it stops the run.
+        attempts still running and saves the archive, then re-raises. The teams finished so far
+        are on disk, but a rerun needs a fresh run folder (``check_fresh_run_dir`` refuses one that
+        holds an archive.json), so it evaluates from the start. A team not yet finished is saved
+        without results. Any other error cancels the attempts still running and propagates: it
+        is a bug, and it stops the run.
         """
         start_time = time.time()
         for team in teams:
             assert not self.archive.contains(team), (
-                f"Team {self.archive.get_id(team)} is already archived; replay its "
-                f"record (collect_teams_to_evaluate) instead of evaluating it again.")
+                f"Team {self.archive.get_id(team)} is already archived; a batch must hold only "
+                f"configurations the run has not evaluated (reproduction.py).")
         team_ids = [self.archive.reserve(team) for team in teams]
 
         team_sizes = [len(team.get_roster()) for team in teams]
@@ -882,58 +1030,6 @@ class EA:
         self.archive.finalize(team)
         return
 
-    # ------------------------------- archive -----------------------------------------
-
-    def collect_teams_to_evaluate(self, teams: List[Team]) -> List[Team]:
-        """
-        Return the teams whose genomes still need evaluating
-        and replay the evaluation record for any already-seen genome.
-        """
-        to_evaluate: List[Team] = []
-        reused_run = 0
-        reused_seen = 0
-        # External archives keep the eval_cnt of the run that wrote them.
-        mismatched = 0
-        for team in teams:
-            if self.archive.contains(team):
-                # Seen this genome earlier this run: replay
-                self.archive.apply_results(team)
-                reused_run += 1
-            elif self.seen_archive.contains(team):
-                # Seen this genome in another replicate's archive: replay
-                self.seen_archive.apply_results(team)
-                reused_seen += 1
-                mismatched += len(team.get_all_performance()) != self.eval_cnt
-            else:
-                to_evaluate.append(team)
-        if reused_run or reused_seen:
-            print(f"  [archive] reusing {reused_run + reused_seen}/{len(teams)} "
-                  f"teams ({reused_run} from this run, {reused_seen} from external "
-                  f"archives); evaluating the remaining {len(to_evaluate)} new genomes.",
-                  flush=True)
-        if mismatched:
-            warn(f"{mismatched} team(s) replayed from external archives carry a different "
-                 f"number of evaluations than this run's eval_cnt ({self.eval_cnt}); the "
-                 f"generation summary's every-evaluation totals are not comparable across "
-                 f"generations while they are in the candidates.", source="archive")
-        self.last_replayed_run = reused_run
-        self.last_replayed_external = reused_seen
-        return to_evaluate
-
-    def _record_teams(self, teams: List[Team]) -> None:
-        """Add every not-yet-seen genome in ``teams`` to the archive.
-
-        Only called after evaluation, which has already archived the teams it
-        evaluated. A genome still missing was replayed from an external archive by
-        collect_teams_to_evaluate, and is recorded with that file and id as source.
-        """
-        for team in teams:
-            if not self.archive.contains(team):
-                source = (self.seen_archive.source_of(team)
-                          if self.seen_archive.contains(team) else None)
-                self.archive.add(team, source=source)
-        return
-
     # ------------------------------- data tracking -----------------------------------------
 
     def report_generation(self, generation: int, gen_seconds: float,
@@ -971,15 +1067,16 @@ class EA:
                 return float(sum(sum(getattr(t, values)()) for t in group))
 
             total_tokens = int(total(teams, "get_all_token_count"))
-            total_cost = total(teams, "get_all_cost")
+            total_cost = total(teams, "get_all_usd_cost")
+            total_apwt = total(teams, "get_all_apwt")
             failed_tokens = int(total(failed, "get_all_token_count"))
-            failed_cost = total(failed, "get_all_cost")
+            failed_cost = total(failed, "get_all_usd_cost")
+            failed_apwt = total(failed, "get_all_apwt")
 
             n_new = len(self.last_team_seconds)
-            n_replayed = self.last_replayed_run + self.last_replayed_external
-            n_carried = len(teams) - n_new - n_replayed
+            n_carried = len(teams) - n_new
             assert n_carried >= 0, (
-                f"{len(teams)} distinct candidates but {n_new} new and {n_replayed} replayed.")
+                f"{len(teams)} distinct candidates but {n_new} new.")
 
             # The best team's median evaluation, so the metrics match the median ROC-AUC
             # it was ranked on.
@@ -992,22 +1089,25 @@ class EA:
                 n_candidates=len(teams),
                 n_new=n_new,
                 n_carried=n_carried,
-                n_replayed_run=self.last_replayed_run,
-                n_replayed_external=self.last_replayed_external,
                 n_successful=len(successful),
                 n_failed=len(failed),
                 n_survivors=len(self.population),
                 successful_roc_auc=self._quartiles([t.get_median_performance() for t in successful]),
                 successful_tokens=self._quartiles([t.get_median_token_count() for t in successful]),
-                successful_cost_usd=self._quartiles([t.get_median_cost() for t in successful]),
+                successful_usd_cost=self._quartiles([t.get_median_usd_cost() for t in successful]),
                 failed_tokens=self._quartiles([t.get_median_token_count() for t in failed]),
-                failed_cost_usd=self._quartiles([t.get_median_cost() for t in failed]),
+                failed_usd_cost=self._quartiles([t.get_median_usd_cost() for t in failed]),
                 total_tokens=total_tokens,
-                total_cost_usd=total_cost,
+                total_usd_cost=total_cost,
                 failed_total_tokens=failed_tokens,
-                failed_total_cost_usd=failed_cost,
+                failed_total_usd_cost=failed_cost,
                 failed_tokens_pct=100.0 * failed_tokens / total_tokens if total_tokens else 0.0,
-                failed_cost_pct=100.0 * failed_cost / total_cost if total_cost else 0.0,
+                failed_usd_cost_pct=100.0 * failed_cost / total_cost if total_cost else 0.0,
+                successful_apwt=self._quartiles([t.get_median_apwt() for t in successful]),
+                failed_apwt=self._quartiles([t.get_median_apwt() for t in failed]),
+                total_apwt=total_apwt,
+                failed_total_apwt=failed_apwt,
+                failed_apwt_pct=100.0 * failed_apwt / total_apwt if total_apwt else 0.0,
                 generation_seconds=float(gen_seconds),
                 evaluation_seconds=float(self.last_eval_seconds),
                 team_seconds_mean=float(np.mean(team_seconds)),
@@ -1029,8 +1129,7 @@ class EA:
 
         A candidate bred before ``generation`` is a carried-over survivor; the rest
         were bred this generation (or are initial teams, in generation -1) and give
-        the lineage stamped on them by produce_offspring. That lineage is this
-        breeding's, even when the genome's record was replayed from an earlier one.
+        the lineage stamped on them by propose_offspring.
         The ranks are over the same teams and scores survival selection ranked, so
         a survivor's front 0 is front zero of the population too.
         """
@@ -1050,6 +1149,9 @@ class EA:
                 origin, parent_ids = "carried", None
             elif team.get_variation() is None:
                 origin, parent_ids = "init", None
+            elif team.get_variation() == RANDOM_FALLBACK:
+                # A random draw has no parents: its parent ids are the -1 placeholders.
+                origin, parent_ids = RANDOM_FALLBACK, None
             else:
                 origin, parent_ids = team.get_variation(), team.get_parent_ids()
             team_id = self.archive.get_id(team)
@@ -1072,8 +1174,7 @@ class EA:
         evaluation record) to ``archive.json`` in the run folder, replacing the
         previous save.
 
-        The archive only grows, so the latest save holds the whole run so far; it
-        can be passed back as an external archive to replay these evaluations.
+        The archive only grows, so the latest save holds the whole run so far.
         Errors are caught and printed here: a failed save must not take down a run
         that has already spent hours of LLM time.
         """
@@ -1098,34 +1199,21 @@ class EA:
             print(f"  [reporting] generation {generation} frames failed: {exc!r}", flush=True)
             return None
 
-    def _save_phase_front(self, teams: List[Team], filename: str, title: str) -> None:
-        """Plot every team of an evaluation phase, failures included, to
-        ``Visuals/All_Front_PNG/{filename}``.
-
-        The x-axis is the run's objective 2. Every team must already be archived
-        (callers run this after ``_record_teams``) so its id can be drawn. Errors are
-        caught and printed here: reporting must never take down a run that has
-        already spent hours of LLM time.
-        """
-        try:
-            _, front_data = self._front_plot_data(teams)
-            plot_front(**front_data, objective_2=self.objective_2, title=title,
-                       subtitle=f"{len(front_data['ids'])} teams (failures included)",
-                       out_path=os.path.join(self.front_png_dir, filename))
-        except Exception as exc:
-            print(f"  [reporting] {filename} failed: {exc!r}", flush=True)
-        return
-
     def _save_archive_front(self) -> None:
         """Plot every team in the archive, failures included, to
-        ``Visuals/All_Front_PNG/all_front.png``.
+        ``Visuals/All_Front_PNG/all_front.png``, from ``archive_fronts.csv``.
 
-        The end-of-run companion to the per-generation plots: one marker per
-        unique genome the run evaluated, so the picture spans every generation.
-        Errors are caught and printed by ``_save_phase_front``.
+        The end-of-run companion to the per-generation plots: one marker per unique genome the
+        run evaluated, so the picture spans every generation. The x-axis is the run's objective
+        2. Errors are caught and printed here: reporting must never take down a run that has
+        already spent hours of LLM time.
         """
-        self._save_phase_front([record.team for record in self.archive.records()],
-                               "all_front.png", title="Whole run: every evaluated team")
+        filename = "all_front.png"
+        try:
+            plot_archive_fronts(self.archive_fronts_path, self.objective_2,
+                                os.path.join(self.front_png_dir, filename), ALL_FRONT_TITLE)
+        except Exception as exc:
+            print(f"  [reporting] {filename} failed: {exc!r}", flush=True)
         return
 
     def _front_plot_data(self, teams: List[Team]) -> Tuple[List[Team], Dict[str, Any]]:
@@ -1156,3 +1244,46 @@ class EA:
                               "dominated": np.setdiff1d(viable, front).astype(np.int64),
                               "failed": np.setdiff1d(np.arange(len(unique_teams)),
                                                      viable).astype(np.int64)}
+
+    # ------------------------------- static messages -----------------------------------------
+
+    @staticmethod
+    def run_size_message(pop_size: int, gens: int, eval_cnt: int) -> str:
+        """The run's size, printed before the run touches its task, catalog, models or Ray, so a
+        user who did not mean to run that many configurations can cancel within seconds."""
+        total = pop_size * (gens + 1)
+        attempts = total * eval_cnt
+        if gens == 0:
+            head = (f"Run size: pop_size {pop_size}, random search -> {total} distinct team "
+                    f"configurations")
+            detail = f"({pop_size} initial random teams, no generations)"
+        else:
+            noun = "generation" if gens == 1 else "generations"
+            head = (f"Run size: pop_size {pop_size}, {gens} {noun} -> {total} distinct team "
+                    f"configurations")
+            detail = f"({pop_size} initial + {gens} x {pop_size} offspring)"
+        return f"{head}\n          {detail}, {attempts} evaluation attempts at eval_cnt {eval_cnt}."
+
+    @staticmethod
+    def check_fresh_run_dir(run_dir: str) -> None:
+        """Fail unless the run folder has no archive.json yet.
+
+        Every run starts with an empty archive, so a folder that already holds one belongs to
+        an earlier run, and writing into it would mix two runs' records. The caller should give
+        each run its own ``--save_directory`` (the folder is
+        ``<save_directory>/runs/<task_name>``). The EA checks this before any model is set up.
+        """
+        archive_path = os.path.join(run_dir, ARCHIVE_JSON)
+        assert not os.path.exists(archive_path), (
+            f"{archive_path} already exists, so this folder belongs to an earlier run. Give each "
+            f"run its own --save_directory (e.g. one per seed).")
+
+    @staticmethod
+    def _write_json(path: str, payload: Dict[str, Any]) -> None:
+        """Write ``payload`` to ``path`` as JSON, through a temporary file, so a crash mid-write
+        leaves the previous file rather than a truncated one."""
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, path)
