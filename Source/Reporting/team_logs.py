@@ -35,6 +35,7 @@ from ..Evaluation.outcome import RunOutcome
 from ..Evaluation.result import FeatureColumn, EvalResult
 from ..Evaluation.run_graph import GraphRun, Handoff
 from ..Evaluation.scoring import FOLD_METRICS
+from ..Evaluation.usage import RunCost, TokenUsage
 from ..Optimizer.objectives import PERFORMANCE_LABEL
 from ..Team_Builder.team import Team
 from ..Team_Builder.tool_call_feedback import recovered_malformed_calls
@@ -56,7 +57,7 @@ TEAM_EVALUATION_COLUMNS = (
     "performance",
     *_METRIC_COLUMNS,
     "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
-    "token_count", "cost_usd",
+    "token_count", "usd_cost", "apwt",
     "eval_seconds", "eval_minutes",
     "n_features", "n_accepted", "n_rejected", "n_pending", "feature_names", "run_status")
 
@@ -188,11 +189,31 @@ def write_worker_transcripts(out_dir: str, run: GraphRun, workers: Sequence[str]
                     json.dumps(payload, indent=2) + "\n")
 
 
+def _breakdown(usage: TokenUsage) -> str:
+    return (f"input {usage.input_tokens:,}, output {usage.output_tokens:,}, "
+            f"cached input {usage.cached_input_tokens:,}, "
+            f"cache writes {usage.cache_write_input_tokens:,}")
+
+
+@typechecked
+def _usage_lines(cost: RunCost) -> List[str]:
+    """The token and USD lines of a RUN SUMMARY: the run's totals, then one line per agent
+    that made a model call. Kept apart from write_run_history so the wording can be tested
+    without a GraphRun."""
+    lines = [f"tokens: {cost.usage.total_tokens:,} ({_breakdown(cost.usage)})",
+             f"usd_cost: {cost.usd_cost:.6f}",
+             f"apwt: {cost.apwt:,.0f}"]
+    for role, agent in cost.per_agent.items():
+        lines.append(f"  {role} ({agent.model}): {agent.usage.total_tokens:,} tokens "
+                     f"({_breakdown(agent.usage)}), ${agent.usd_cost:.6f}, "
+                     f"APWT {agent.apwt:,.0f}")
+    return lines
+
+
 @typechecked
 def write_run_history(path: str, run: GraphRun, result: EvalResult) -> None:
     """Every message of the attempt that counted, then its RUN SUMMARY."""
     r = result
-    usage = r.cost.usage
     summary = [f"\n{_RULE} RUN SUMMARY {_RULE}",
                f"team: {r.team_id}  generation: {r.generation}  eval: {r.eval_index}",
                f"attempts: {r.attempts}"]
@@ -205,15 +226,7 @@ def write_run_history(path: str, run: GraphRun, result: EvalResult) -> None:
     summary += [f"  {agent}: {error}" for agent, error in recovered]
     summary.append(f"performance ({PERFORMANCE_LABEL}, mean over CV folds of the dev split): "
                    + (_performance(r) if r.score is not None else "0 (not scored)"))
-    summary += [f"eval_seconds: {r.eval_seconds:.2f}",
-                f"tokens: {usage.total_tokens:,} (input {usage.input_tokens:,}, output "
-                f"{usage.output_tokens:,}, cached input {usage.cached_input_tokens:,}, "
-                f"cache writes {usage.cache_write_input_tokens:,})",
-                f"cost_usd: {r.cost.total_usd:.6f}"]
-    for role, agent in r.cost.per_agent.items():
-        summary.append(f"  {role} ({agent.model}): {agent.usage.total_tokens:,} tokens "
-                       f"(cached input {agent.usage.cached_input_tokens:,}, cache writes "
-                       f"{agent.usage.cache_write_input_tokens:,}), ${agent.cost_usd:.6f}")
+    summary += [f"eval_seconds: {r.eval_seconds:.2f}", *_usage_lines(r.cost)]
     if r.score is not None:
         summary += ["metrics: " + json.dumps(r.score.metrics, sort_keys=True)]
     summary += ["", f"feature decisions ({len(r.outcome.decisions)}), "
@@ -276,7 +289,8 @@ def append_team_evaluation(csv_path: str, result: EvalResult) -> None:
            f"{r.performance:.6f}",
            *[_metric(metrics, key) for key in _METRIC_COLUMNS],
            usage.input_tokens, usage.output_tokens, usage.cached_input_tokens,
-           usage.cache_write_input_tokens, usage.total_tokens, f"{r.cost.total_usd:.6f}",
+           usage.cache_write_input_tokens, usage.total_tokens, f"{r.cost.usd_cost:.6f}",
+           f"{r.cost.apwt:.6f}",
            f"{r.eval_seconds:.2f}", f"{r.eval_seconds / 60.0:.2f}",
            len(names), r.outcome.n_accepted, r.outcome.n_rejected, r.outcome.n_pending,
            # "; " rather than ",": catalog names contain commas and " | ".
@@ -309,7 +323,8 @@ def print_evaluation(result: EvalResult) -> None:
     retries = f"  |  {r.attempts} attempts" if r.attempts > 1 else ""
     print(f"    Team {r.team_id} eval {r.eval_index}: {r.outcome.status.value}, "
           f"{len(r.outcome.features)} features  |  {score}  |  "
-          f"{r.cost.usage.total_tokens:,} tokens, ${r.cost.total_usd:.4f}  |  "
+          f"{r.cost.usage.total_tokens:,} tokens, ${r.cost.usd_cost:.4f}, "
+          f"APWT {r.cost.apwt:,.0f}  |  "
           f"{r.eval_seconds:.1f}s{retries}", flush=True)
 
 
