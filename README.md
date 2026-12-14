@@ -56,8 +56,18 @@ parameters (for example temperature). A team carries forward only if its median 
 is above 0, so at least half of its evaluations must finalize. Survivors are chosen by
 non-dominated rank and crowding distance.
 
-**The holdout** (20% by default, split with its own seed) is used once, after the last
-generation, to score the final Pareto front.
+**The holdout** (20% by default, split with its own seed) is used once, after the search, to
+score front zero of the whole archive, but only for a run given `--run_holdout`. Otherwise the run writes
+`archive_fronts.csv` (one row per archive entry; its front zero under the run's objective is the frozen front),
+and that front is scored offline from the file.
+
+**Every run is defined by `--pop_size` and `--gens`.** A run evaluates exactly
+`pop_size x (gens + 1)` distinct team configurations, starting from an empty archive: `pop_size`
+random teams, then `gens` offspring batches of `pop_size` each. A population of 10 and 3 generations
+evaluate 40 configurations, and the run prints that size before anything else starts. `--gens 0` is
+random search. Each offspring batch is filled with configurations the run has not evaluated before,
+falling back to a random draw when variation keeps repeating one. The run is complete only when it
+evaluates exactly that many. See [Source/Optimizer/README.md](Source/Optimizer/README.md).
 
 Evaluations run in parallel as Ray tasks. A deeper walkthrough of every package is in
 [Source/README.md](Source/README.md), and each package folder has its own README.
@@ -112,12 +122,14 @@ Every model listed under `models` is in the gene pool. Per model:
 | ----------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `provider`                                | `ollama`, `azure_openai`, `azure_ai` or `azure_anthropic`                                           |
 | `endpoint`                                | Server URL (for Ollama, `http://host:port`)                                                         |
-| `input_per_million`, `output_per_million` | Price per million tokens                                                                            |
-| `cached_input_per_million`, `cache_write_input_per_million` | Price per million cache-read and cache-write input tokens; each defaults to the input rate |
+| `usd`                                     | Dollar rates behind `usd_cost`: `per_tokens`, `input`, `output`, and optional `cached_input` and `cache_write_input` (each defaults to `input`) |
+| `apwt`                                    | The same block for APWT (active-parameter-weighted tokens), with the same keys and arithmetic   |
 | `param_space`                             | Each knob's allowed values; knobs with several values evolve, single-value knobs are fixed settings |
 
-For local models, the price equals the **active** parameter count in billions (mixture-of-experts
-models are priced by their active parameters), so the cost objective tracks compute rather than a vendor price list.
+Both blocks are required. An agent's amount is `(billable_input·input + cached·cached_input + written·cache_write_input + output_tokens·output) / per_tokens`, where `billable_input` is its input tokens minus the cached and written ones. `per_tokens` is a positive whole number (for example `1000000` for a per-million price, or `1` for a per-token rate). Old flat keys such as `input_per_million` are refused at load.
+
+For local models, the `apwt` block's `input` and `output` hold the **active** parameter count in billions (mixture-of-experts
+models use their active parameters), so the APWT objective tracks compute rather than a vendor price list. Its `usd` block is zero unless you give it a real rate.
 
 Run-wide settings, all required except the last:
 
@@ -137,7 +149,7 @@ Run-wide settings, all required except the last:
 
 ```bash
 python runner.py \
-    --seed 0 --pop_size 10 --gens 4 --eval_cnt 5 --cores 6 \
+    --seed 0 --pop_size 10 --gens 3 --eval_cnt 5 --cores 6 \
     --mut_parameters_cnt 1 --prob_mut_topology 0.5 --crossover_prob 0.5 \
     --prob_mut_blueprint 0.2 --prob_mut_parameters 0.5 \
     --task_name task --target_column y \
@@ -148,8 +160,13 @@ python runner.py \
     --save_directory Save_Dir/
 ```
 
+`--gens` is required: the run evaluates `pop_size x (gens + 1)` configurations (10 x 4 = 40 here),
+and `--gens 0` is random search. Give each run its own `--save_directory` (one per seed, say), since a run folder may not already hold an
+`archive.json`.
+
 `python runner.py --help` documents every option, including `--holdout_fraction`,
-`--split_seed`, `--cv_folds`, `--objective_2` and `--check_models`.
+`--split_seed`, `--scoring_seed`, `--cv_folds`, `--objective_2`, `--max_variation_proposals`,
+`--max_fallback_draws`, `--run_holdout` and `--check_models`.
 
 ---
 
@@ -162,8 +179,12 @@ Each run writes to `<save_directory>/runs/<task_name>/`:
 | `archive.json`                                     | Every evaluated team: genome, all evaluations, objectives                                  |
 | `team_evaluations.csv`                             | One row per evaluation                                                                     |
 | `generation_summary.csv`, `generation_members.csv` | Per-generation statistics and membership                                                   |
-| `holdout_results.json`                             | The final Pareto front scored on the holdout                                               |
+| `holdout_results.json`                             | Front zero of the whole archive, scored on the holdout (only with `--run_holdout`)         |
+| `archive_fronts.csv`                               | One row per archive entry: lineage, medians, and front rank under each objective. Front zero is the frozen front, scored offline |
+| `run_status.json`                                  | Settings, distinct configurations evaluated, and whether the run completed, with the reason if not |
+| `offspring_accounting.csv`                         | Per generation: proposals and duplicates by kind, random fallbacks, configurations evaluated |
 | `data_split.json`                                  | The dev/holdout split manifest                                                             |
+| `model_rates.json`                                 | The rates each model is charged at for this run (`usd` and `apwt`), written before the first team runs; with litellm prices, the litellm version too |
 | `Team_Results/Team_<id>/Eval_<i>/`                 | `team.txt`, `run_history.log` (full transcript), per-worker transcripts, feature decisions |
 | `Visuals/`                                         | Pareto front plots per generation and GIFs of the run                                      |
 
