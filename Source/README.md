@@ -1,7 +1,7 @@
 # Source/
 
 GENASYS evolves teams of LLM agents that propose features for a prediction task. Each team
-is scored on two objectives with NSGA-II: ROC-AUC (maximized) and token count or USD cost
+is scored on two objectives with NSGA-II: ROC-AUC (maximized) and USD cost or APWT
 (minimized). `runner.py` at the repo root builds the factories and the EA, then runs it.
 
 ## Running
@@ -75,8 +75,9 @@ runner.py
             Optimizer/archive.py        reserve an id per team up front, record it once evaluated
             Optimizer/nsga_tool.py      rank, select survivors
             Reporting/                  CSVs, front plots, frames
-       └─ after the last generation:
-            Optimizer/evolver.py        final front scored once on the holdout (no LLM)
+       └─ after the search:
+            Reporting/archive_fronts.py archive_fronts.csv: one row per archive entry; front zero is the frozen front
+            Optimizer/evolver.py        final front scored once on the holdout (no LLM), only with --run_holdout
             Reporting/holdout.py        holdout_results.json + console summary
   └─ Reporting/animations.py  GIFs after the run
 ```
