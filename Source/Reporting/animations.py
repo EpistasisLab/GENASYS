@@ -4,7 +4,8 @@
   candidates.gif  everyone who competed (population + offspring), colored by whether it
                   survived, under the candidates' front zero.
   offspring.gif   where each generation's offspring came from: shape and color give the
-                  variation that bred a child, lines join it to its parents.
+                  variation that bred a child, lines join it to its parents. A random
+                  fallback has no parents, so it is a star with no lines.
   front_zero.gif  front zero of each generation's candidates (population + offspring),
                   with the earlier fronts fading behind it.
 
@@ -24,7 +25,7 @@ Drawing only: the fronts, origins and outcomes are the EA's, read back from the 
 folder by run_history.py. In make_run_gifs every frame of every GIF shares one figure
 size, one marker size and one set of axis limits (taken from the whole run), so a
 point that moves on screen really moved in objective space. Cost is plotted on a
-linear axis, token count on a log axis.
+linear axis, APWT on a log axis.
 
 Errors are not caught here; the caller decides whether a broken GIF matters.
 """
@@ -41,7 +42,7 @@ from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter  # noqa: 
 from PIL import Image  # noqa: E402
 from typeguard import typechecked  # noqa: E402
 
-from ..Optimizer.objectives import (OBJECTIVE_2_LABELS, OBJECTIVE_COST_USD,  # noqa: E402
+from ..Optimizer.objectives import (OBJECTIVE_2_LABELS, OBJECTIVE_USD_COST,  # noqa: E402
                                     PERFORMANCE_LABEL, PERFORMANCE_NO_SKILL,
                                     format_objective_2)
 from .run_history import GenerationFrame, RunHistory, load_run_history  # noqa: E402
@@ -74,11 +75,13 @@ _LINEAGE_ALPHA = 0.35
 _FRONT_ID, _FAILED_ID, _ID = "#7b241c", "#7f8c8d", "#2c3e50"
 
 # The variation that bred an offspring (generation_members.csv's origin) -> marker and
-# colors. The faces are light so the id inside stays readable.
-_VARIATION_MARKERS = {"m": "^", "c": "s", "cm": "D"}
-_VARIATION_EDGES = {"m": "#2874a6", "c": "#d68910", "cm": "#7d3c98"}
-_VARIATION_FACES = {"m": "#aed6f1", "c": "#fad7a0", "cm": "#d2b4de"}
-_VARIATION_LABELS = {"m": "mutation", "c": "crossover", "cm": "crossover + mutation"}
+# colors. The faces are light so the id inside stays readable. 'r' is a random fallback
+# it has no parents, so it is drawn without lineage lines, with its own star.
+_VARIATION_MARKERS = {"m": "^", "c": "s", "cm": "D", "r": "*"}
+_VARIATION_EDGES = {"m": "#2874a6", "c": "#d68910", "cm": "#7d3c98", "r": "#1d8348"}
+_VARIATION_FACES = {"m": "#aed6f1", "c": "#fad7a0", "cm": "#d2b4de", "r": "#abebc6"}
+_VARIATION_LABELS = {"m": "mutation", "c": "crossover", "cm": "crossover + mutation",
+                     "r": "random fallback"}
 
 Axes = Tuple[Tuple[float, float], Tuple[float, float]]
 
@@ -255,8 +258,10 @@ def _draw_candidates(ax, history: RunHistory, k: int, frame: GenerationFrame, li
 
 def _draw_offspring(ax, history: RunHistory, k: int, frame: GenerationFrame, limits: Axes):
     teams, style = history.teams, _style(history)
-    bred = [i for i in frame.candidates if frame.parents[i] is not None]
-    parent_ids = {p for i in bred for p in frame.parents[i]}
+    # Every offspring this generation: bred teams and random fallbacks. A fallback has no
+    # parents, so it is drawn without lineage lines.
+    bred = [i for i in frame.candidates if frame.origins[i] not in ("init", "carried")]
+    parent_ids = {p for i in bred if frame.parents[i] for p in frame.parents[i]}
     if frame.generation < 0:
         # Nothing bred yet: the initial teams stand in as the first parents.
         _scatter(ax, history, [i for i in frame.candidates if not teams[i].failed], "o",
@@ -277,6 +282,8 @@ def _draw_offspring(ax, history: RunHistory, k: int, frame: GenerationFrame, lim
 
     # One line per distinct parent: a mutation's parent_1 == parent_2 draws one.
     for i in bred:
+        if frame.parents[i] is None:
+            continue
         child_x, child_y = _pinned_xy(history, [i], limits)
         for p in sorted(set(frame.parents[i])):
             parent_x, parent_y = _pinned_xy(history, [p], limits)
@@ -347,7 +354,7 @@ def _xy(history: RunHistory, ids: List[int]):
 
 
 def _pinned_xy(history: RunHistory, ids: List[int], limits: Axes):
-    """``_xy``, with x held inside the left edge: a failure can report 0 tokens, which a
+    """``_xy``, with x held inside the left edge: a failure can report 0 APWT, which a
     log axis cannot place, so it is pinned there rather than lost."""
     x, y = _xy(history, ids)
     return np.maximum(x, limits[0][0]), y
@@ -440,14 +447,14 @@ def _label_points(ax, history: RunHistory, ids: List[int], limits: Axes, style: 
 
 
 def _x_limits(values: List[float], objective_2: str) -> Tuple[float, float]:
-    """Padded range of ``values``: linear for cost, logarithmic for token count."""
+    """Padded range of ``values``: linear for USD cost, logarithmic for APWT."""
     assert values, "Nothing to plot."
-    if objective_2 == OBJECTIVE_COST_USD:
+    if objective_2 == OBJECTIVE_USD_COST:
         lo, hi = min(values), max(values)
         pad = 0.06 * (hi - lo) if hi > lo else max(0.05 * abs(hi), 0.01)
         return lo - pad, hi + pad
     positive = [v for v in values if v > 0]
-    assert positive, "A log axis needs at least one positive token count."
+    assert positive, "A log axis needs at least one positive APWT."
     lo, hi = min(positive), max(positive)
     # Same 6% padding, measured in decades; a single value gets a quarter decade.
     pad = 0.06 * np.log10(hi / lo) if hi > lo else 0.25
@@ -467,7 +474,7 @@ def _y_limits(values: List[float]) -> Tuple[float, float]:
 
 def _style_axes(ax, objective_2: str, limits: Axes) -> None:
     (x_lo, x_hi), (y_lo, y_hi) = limits
-    if objective_2 == OBJECTIVE_COST_USD:
+    if objective_2 == OBJECTIVE_USD_COST:
         ax.set_xscale("linear")
     else:
         ax.set_xscale("log")
