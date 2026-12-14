@@ -4,14 +4,15 @@ Kept apart from evolver.py so that runner.py and the reporting code can name the
 objective without importing the EA (and with it every agent factory).
 """
 
-# Raw token count across all agents in a team's run. Comparable only when every agent
-# uses the same model; once models are mixed a token stops having a fixed price.
-OBJECTIVE_TOKEN_COUNT = "token_count"
+# USD, each agent priced at its own model's usd rates from model_config.json.
+OBJECTIVE_USD_COST = "usd_cost"
 
-# USD, each agent priced at its own model's rates from model_config.json.
-OBJECTIVE_COST_USD = "cost_usd"
+# Active-Parameter-Weighted Tokens: each agent's tokens weighted by its model's apwt rates
+# (Experiment/updates.md section 6). With each rate set to the model's active parameters in
+# billions and per_tokens 1, the value is raw B-parameter·tokens.
+OBJECTIVE_APWT = "apwt"
 
-VALID_OBJECTIVES = (OBJECTIVE_TOKEN_COUNT, OBJECTIVE_COST_USD)
+VALID_OBJECTIVES = (OBJECTIVE_USD_COST, OBJECTIVE_APWT)
 
 # --- display ---------------------------------------------------------------------------
 # How the two objectives are named and printed in plots, the console and the CSVs.
@@ -23,14 +24,14 @@ PERFORMANCE_LABEL = "ROC-AUC"
 PERFORMANCE_NO_SKILL = 0.5
 
 OBJECTIVE_2_LABELS = {
-    OBJECTIVE_COST_USD: "Cost (USD)",
-    OBJECTIVE_TOKEN_COUNT: "Token count",
+    OBJECTIVE_USD_COST: "Cost (USD)",
+    OBJECTIVE_APWT: "APWT (B-parameter·tokens)",
 }
 
 
 def format_objective_2(value: float, objective_2: str, decimals: int) -> str:
-    """``$0.37`` for cost (``decimals`` places), ``152,340`` for a token count."""
+    """``$0.37`` for cost (``decimals`` places), ``31,000`` for APWT."""
     assert objective_2 in VALID_OBJECTIVES, f"Unknown objective_2: {objective_2}."
-    if objective_2 == OBJECTIVE_COST_USD:
+    if objective_2 == OBJECTIVE_USD_COST:
         return f"${value:,.{decimals}f}"
     return f"{value:,.0f}"
