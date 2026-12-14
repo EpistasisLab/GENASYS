@@ -14,7 +14,7 @@ from typing import Any, Dict, List
 from typeguard import typechecked
 
 from ..Evaluation.scoring import HoldoutScore
-from ..Optimizer.objectives import (OBJECTIVE_2_LABELS, OBJECTIVE_COST_USD, PERFORMANCE_LABEL,
+from ..Optimizer.objectives import (OBJECTIVE_2_LABELS, OBJECTIVE_USD_COST, PERFORMANCE_LABEL,
                                     format_objective_2)
 
 HOLDOUT_RESULTS = "holdout_results.json"
@@ -38,7 +38,8 @@ class HoldoutResult:
     evaluation: int
     median_roc_auc: float
     median_token_count: int
-    median_cost_usd: float
+    median_usd_cost: float
+    median_apwt: float
     dev_metrics: Dict[str, Any]
     features: List[Dict[str, Any]]
     score: HoldoutScore
@@ -53,7 +54,8 @@ class HoldoutResult:
                 "evaluation": self.evaluation,
                 "median_roc_auc": self.median_roc_auc,
                 "median_token_count": self.median_token_count,
-                "median_cost_usd": self.median_cost_usd,
+                "median_usd_cost": self.median_usd_cost,
+                "median_apwt": self.median_apwt,
                 "roc_auc_gap": self.roc_auc_gap,
                 "dev_metrics": self.dev_metrics,
                 "holdout_metrics": self.score.metrics,
@@ -63,16 +65,19 @@ class HoldoutResult:
 
 @typechecked
 def write_holdout_results(path: str, task_name: str, objective_2: str, seed: int,
-                          n_dev_rows: int, n_holdout_rows: int,
+                          scoring_seed: int, n_dev_rows: int, n_holdout_rows: int,
                           results: List[HoldoutResult]) -> None:
     """Write every front team's result to ``path``, in front order (cheapest first).
 
+    ``seed`` is the search seed (the EA's rng) and ``scoring_seed`` the seed the folds and
+    XGBoost used. Both are recorded, since they are separate settings.
     ``team_id`` is the team's id in ``archive.json``, which holds its roster.
     """
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     payload = {"task_name": task_name,
                "objective_2": objective_2,
                "seed": seed,
+               "scoring_seed": scoring_seed,
                "n_dev_rows": n_dev_rows,
                "n_holdout_rows": n_holdout_rows,
                "teams": [r.to_dict() for r in results]}
@@ -90,7 +95,7 @@ def print_holdout_summary(results: List[HoldoutResult], objective_2: str,
     scored, so the gap compares the same feature set on the two splits.
     """
     def objective_2_text(r: HoldoutResult) -> str:
-        value = r.median_cost_usd if objective_2 == OBJECTIVE_COST_USD else r.median_token_count
+        value = r.median_usd_cost if objective_2 == OBJECTIVE_USD_COST else r.median_apwt
         return format_objective_2(float(value), objective_2, _COST_DECIMALS)
 
     lines = ["=" * 80,
