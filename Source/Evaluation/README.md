@@ -8,8 +8,8 @@ Runs a team's graph, scores its features and prices the run.
 | `evaluator.py` | `EvaluationRecorder` (driver side): `record(result)` appends the run's `team_evaluations.csv` row and counts evaluations lost to the provider in a row. Raises `ProviderAbort` once `abort_after_consecutive_infra_failures` is reached. |
 | `run_graph.py` | `invoke_graph` → `GraphRun` (state, error, worker `Handoff`s). `is_infrastructure_error`. Re-raises matcher/retriever/KG contract errors. |
 | `outcome.py` | `describe_outcome` → `RunOutcome` (`RunStatus`, `FeatureRecord`s). `feature_decisions`. |
-| `scoring.py` | `cross_validate` → `CVScore`; `score_holdout` → `HoldoutScore`; `assert_enough_per_class`; `FOLD_METRICS`. |
-| `usage.py` | `aggregate_usage` (tokens per agent), `price_usage` → `RunCost`. |
+| `scoring.py` | `cross_validate` → `CVScore`; `score_holdout` → `HoldoutScore`; `assert_enough_per_class`; `FOLD_METRICS`. Folds and XGBoost use the run's scoring seed (`--scoring_seed`, default 42), never the search seed, so every arm and run scores on the same folds. |
+| `usage.py` | `aggregate_usage` (tokens per agent), `price_usage` → `RunCost`. `AgentCost.to_dict()` is each agent's entry in an evaluation's `agent_usage` in `archive.json`. |
 | `result.py` | `EvalResult` (one evaluation; `team_kwargs()`), `FeatureColumn`, `feature_columns`. |
 
 Inside `evaluator.py`, the steps run in this order: `run_graph` → `outcome` → `scoring` → `usage`, then `result`.
