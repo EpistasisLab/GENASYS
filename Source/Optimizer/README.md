@@ -18,7 +18,7 @@ The NSGA-II loop that evolves teams. Top of the dependency graph.
 
 ## How a run works (`--gens`)
 
-Every run evaluates exactly `pop_size x (gens + 1)` distinct team configurations: the initial batch
+A complete run evaluates exactly `pop_size x (gens + 1)` distinct team configurations: the initial batch
 of `pop_size` random teams, then `gens` offspring batches of `pop_size` each. `gens == 0` is random
 search: one batch of random teams and no generations. The run prints this size first
 (`run_size_message`), before it loads the task, catalog, models or Ray.
@@ -26,8 +26,8 @@ search: one batch of random teams and no generations. The run prints this size f
 - **Schedule.** `expected_evaluations` gives the run's size. `EA.__init__` takes `gens`, which is
   required, fixes `self.gens` and `self.expected_evaluations`, and rejects a negative `gens`.
   `EA.evolve` takes no generation count.
-- **Start.** Every run starts with an empty archive, so each configuration it evaluates is new.
-  The run folder must not already hold an `archive.json` (`check_fresh_run_dir`).
+- **Start.** Every run starts with an empty archive and an empty output folder
+  (`check_fresh_run_dir`). This keeps artifacts from earlier incomplete runs separate.
 - **Batches.** `EA._breed` fills each batch with `P` configurations the run has not evaluated,
   using `Reproduction.fill_offspring_batch`. Before the batch starts, `variation_order` gives each
   slot its operator (`m` or `c`), and `parent_selection` gives every slot its parents
@@ -39,12 +39,16 @@ search: one batch of random teams and no generations. The run prints this size f
   reason. `--max_variation_proposals` (10) is the number of tries per slot.
 - **Evaluation.** The batch goes straight to `EA.evaluation`, whose assert is the uniqueness
   check.
-- **Survival.** Unchanged. A failed evaluation counts once toward the expected count, but is never
-  a parent.
+- **Survival.** A team with zero median performance counts once toward the expected count and is
+  ineligible as a parent. A zero-generation random search can complete with an empty front if
+  all its teams fail.
 - **Files.** `run_status.json` is written at the start, after every generation, and at the end. It
-  holds `expected_evaluations` and `gens`. `complete` is true only when the run finished with
+  holds `expected_evaluations`, `gens`, the scoring seed, and the cost objective.
+  `complete` is true only when the run finished with
   `expected_evaluations` distinct configurations and no reason. `offspring_accounting.csv` has one
-  row per generation, the initial batch as -1. `archive_fronts.csv` is written by every run.
+  row per generation. The initial batch is generation -1 and records random duplicate redraws
+  in `initial_dups`. At the end of search, `archive_fronts.csv` records front ranks for the
+  entire archive.
   `model_rates.json` holds the rates each model is charged at, written before the first team runs.
 
 ## Used by

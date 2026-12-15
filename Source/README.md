@@ -29,6 +29,25 @@ start their LLM calls at once. When Azure resources are configured (`R{n}_`),
 (resource, model) deployment. The Ray dashboard starts with the run, and its URL is
 printed at startup (port 8265, or the next free port).
 
+## Experiment runs
+
+Use the schedules in the [experiment plan](../Plan/experiment_plan.md). Give every run a fresh
+output folder and its own search seed. Keep `--split_seed`, `--scoring_seed`, `--cv_folds`,
+and `--eval_cnt` fixed across the comparisons. Use `--objective_2 apwt` for the local GPU pool
+and `--objective_2 usd_cost` for the API pool.
+
+| Experiment | Search | `--pop_size` | `--gens` | Distinct teams per completed run |
+|---|---|---:|---:|---:|
+| 1 | GENASYS | 10 | 3 | 40 |
+| 1 | GENASYS | 5 | 7 | 40 |
+| 1 | Random search | 40 | 0 | 40 |
+| 2 | GENASYS | 10 | 9 | 100 |
+
+Leave `--run_holdout` off for experiment runs. When enabled, it fits one holdout model per
+front team using that team's median-CV feature set. The separate study analysis reads
+`archive_fronts.csv`, `archive.json`, `data_split.json`, and `run_status.json` to score every
+usable attempt from the frozen front. The Statistician and standalone agent have the statistics
+tools. Their calls are recorded in the evaluation transcripts or run history.
 
 ## Folders
 
@@ -54,7 +73,7 @@ runner.py
   └─ Factories/ (one factory per role, prompts loaded and checked)
   └─ Optimizer/evolver.py  EA
        ├─ Task/task.py            load the CSV, split dev / holdout
-       ├─ Knowledge/catalog.py    load the catalog, check it against the cohort
+       ├─ Knowledge/catalog.py    load the catalog, check it against development data
        ├─ the user's SemanticMatcher, Retriever and KnowledgeGraph, built from recipes and probed once
        ├─ Models/model_config.py  models, prices, retry and limit settings
        ├─ Team_Builder/topology.py  which team compositions are allowed

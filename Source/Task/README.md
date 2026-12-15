@@ -5,7 +5,7 @@ The dataset, the target and the dev/holdout split.
 | Module | Contents |
 |---|---|
 | `task.py` | `Task`: loads the CSV, checks the target is a clean 0/1 column with both classes, holds dev and holdout. `render_schema_description`. |
-| `data_split.py` | `split_dev_holdout` (stratified), `describe_split`, `write_split_manifest`. |
+| `data_split.py` | `split_dev_holdout` (stratified by row), `describe_split`, `write_split_manifest` (holdout row indices and development CV fold count). |
 
 ## Used by
 
