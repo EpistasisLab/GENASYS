@@ -17,7 +17,7 @@ same command — reconstructs the identical partition without having to share it
 
 from __future__ import annotations
 
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 import json
 import os
 
@@ -81,12 +81,11 @@ def describe_split(dev: pd.DataFrame, holdout: pd.DataFrame, target_column: str)
 @typechecked
 def write_split_manifest(out_dir: str, dev: pd.DataFrame, holdout: pd.DataFrame,
                          target_column: str, holdout_fraction: float, seed: int,
-                         csv_path: str) -> str:
+                         csv_path: str, cv_folds: Optional[int] = None) -> str:
     """Record which rows were held out in ``out_dir``; returns the file's path.
 
-    Written so the claim "-GP never saw these rows" is checkable after the
-    fact rather than taken on trust, and so a later analysis can reproduce the
-    exact partition without re-deriving it.
+    The saved indices let a later analysis reproduce the exact partition. When given,
+    ``cv_folds`` records how many development folds the run used.
     """
     path = os.path.join(out_dir, SPLIT_MANIFEST)
     manifest: Dict[str, Any] = {
@@ -101,6 +100,8 @@ def write_split_manifest(out_dir: str, dev: pd.DataFrame, holdout: pd.DataFrame,
         "holdout_positive_rate": _positive_rate(holdout, target_column),
         "holdout_row_index": [int(i) for i in holdout.index],
     }
+    if cv_folds is not None:
+        manifest["cv_folds"] = cv_folds
     with open(path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
     return path
