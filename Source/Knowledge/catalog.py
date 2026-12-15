@@ -63,7 +63,7 @@ import math
 import os
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from typeguard import typechecked
@@ -172,7 +172,8 @@ def load_catalog(path: str) -> Dict[str, CatalogEntry]:
 
 
 @typechecked
-def assert_catalog_matches(catalog: Dict[str, CatalogEntry], df: pd.DataFrame) -> None:
+def assert_catalog_matches(catalog: Dict[str, CatalogEntry], df: pd.DataFrame,
+                           target_column: Optional[str] = None) -> None:
     """Fail unless every catalog feature can be encoded from ``df``.
 
     The EA calls this once at startup. It checks that every source column the catalog
@@ -184,11 +185,16 @@ def assert_catalog_matches(catalog: Dict[str, CatalogEntry], df: pd.DataFrame) -
     Args:
         catalog: from ``load_catalog``.
         df: the dataset the features will be encoded from.
+        target_column: when provided, reject any feature that uses the outcome.
     """
     needed: Dict[str, List[str]] = {}
     lab_pairs = set()
     for entry in catalog.values():
-        for column in source_columns(entry):
+        sources = source_columns(entry)
+        assert target_column is None or (entry.feature_name != target_column
+                                         and target_column not in sources), (
+            f"catalog feature '{entry.feature_name}' uses the target column '{target_column}'")
+        for column in sources:
             needed.setdefault(column, []).append(entry.feature_name)
         if entry.encoding == "lab_value":
             lab_pairs.add((entry.encode_params["name_column"],

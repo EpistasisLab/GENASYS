@@ -17,7 +17,7 @@ A contract violation raises its `*ContractError`, and that stops the run.
 
 | Name | File | Use |
 |---|---|---|
-| `load_catalog`, `assert_catalog_matches` | `Optimizer/evolver.py` | Load the catalog and check it against the cohort at startup. |
+| `load_catalog`, `assert_catalog_matches` | `Optimizer/evolver.py` | Load the catalog, check it against development data, and reject features that draw on the outcome. |
 | `CatalogEntry` | `Agents/Tools/`, `Evaluation/`, `Optimizer/preflight.py` | The catalog's entry type. |
 | `build_feature_frame_with_sources` | `Evaluation/evaluator.py` | Encodes a team's features for scoring. |
 | | `Agents/Tools/stats_tools.py` | Encodes features for the statistics, so they see the columns that are scored. |
