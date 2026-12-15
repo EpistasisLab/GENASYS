@@ -47,8 +47,8 @@ and sampling parameters (its *blueprint*):
 **One evaluation** runs the team's LangGraph graph until the Supervisor calls
 `return_final_feature_set`. The committed features are encoded and scored by stratified
 5-fold cross-validation within the dev split. Token usage is priced per model and total
-token usage (input, output, cache reads and cache writes) is recorded. Each team is evaluated `--eval_cnt` times;
-its median ROC-AUC and its cost are its two objectives.
+token usage (input, output, cache reads and cache writes) is recorded. Each team is evaluated `eval_cnt`
+times. Its median ROC-AUC and its cost are its two objectives.
 
 **Evolution** follows NSGA-II. Offspring come from crossover or mutation: adding or
 removing a teammate, giving an agent a new blueprint, or redrawing one of its evolvable
@@ -149,10 +149,7 @@ Run-wide settings, all required except the last:
 
 ```bash
 python runner.py \
-    --seed 0 --pop_size 10 --gens 3 --eval_cnt 5 --cores 6 \
-    --mut_parameters_cnt 1 --prob_mut_topology 0.5 --crossover_prob 0.5 \
-    --prob_mut_blueprint 0.2 --prob_mut_parameters 0.5 \
-    --task_name task --target_column y \
+    --seed 0 --pop_size 10 --gens 3 --cores 6 \
     --csv_path path_to/data.csv \
     --prompt_dir Prompts/ \
     --catalog_path Feature_Catalog/catalog.json \
@@ -160,13 +157,13 @@ python runner.py \
     --save_directory Save_Dir/
 ```
 
-`--gens` is required: the run evaluates `pop_size x (gens + 1)` configurations (10 x 4 = 40 here),
-and `--gens 0` is random search. Give each run its own `--save_directory` (one per seed, say), since a run folder may not already hold an
-`archive.json`.
+`--gens 0` runs random search. A completed run evaluates `pop_size * (gens + 1)` distinct
+configurations. Give each run a fresh output folder under `--save_directory`.
 
-`python runner.py --help` documents every option, including `--holdout_fraction`,
-`--split_seed`, `--scoring_seed`, `--cv_folds`, `--objective_2`, `--max_variation_proposals`,
-`--max_fallback_draws`, `--run_holdout` and `--check_models`.
+Set the task name, target column, evaluations per team, split and scoring settings, variation
+and fallback limits, evaluation pacing, and cost objective in `ea_config` in `runner.py`.
+The input CSV must contain the configured target column. Run `python runner.py --help` for
+command-line options.
 
 ---
 
