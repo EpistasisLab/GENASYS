@@ -148,21 +148,23 @@ ARCHIVE_JSON = "archive.json"
 MODEL_RATES = "model_rates.json"
 # One row per generation, and one for the initial batch (generation -1).
 OFFSPRING_ACCOUNTING = "offspring_accounting.csv"
-ACCOUNTING_COLUMNS = ("generation", *(f.name for f in fields(BatchStats)), "evaluated", "failed")
+ACCOUNTING_COLUMNS = ("generation", *(f.name for f in fields(BatchStats)),
+                      "evaluated", "failed", "initial_dups")
 
 
 @typechecked
 def append_offspring_accounting(path: str, generation: int, stats: BatchStats,
-                                evaluated: int, failed: int) -> None:
+                                evaluated: int, failed: int, initial_dups: int = 0) -> None:
     """Append one generation's row to ``offspring_accounting.csv``: its batch counts, the
     new configurations evaluated, and how many of those failed (median performance 0).
-    The header is written when the file is created. The initial batch is generation -1, with
-    only ``evaluated`` and ``failed`` filled in."""
+    Generation -1 also records duplicate draws from the initial random sampler in ``initial_dups``.
+    The variation and fallback counts are reserved for offspring generations."""
     assert evaluated >= 0 and failed >= 0, (evaluated, failed)
     assert failed <= evaluated, f"{failed} failed of only {evaluated} evaluated."
     write_header = not os.path.exists(path)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    row = [generation, *(getattr(stats, f.name) for f in fields(BatchStats)), evaluated, failed]
+    row = [generation, *(getattr(stats, f.name) for f in fields(BatchStats)), evaluated, failed,
+           initial_dups]
     with open(path, "a", newline="") as f:
         writer = csv.writer(f)
         if write_header:
