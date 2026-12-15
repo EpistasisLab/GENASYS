@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict
 
+from langgraph_supervisor.supervisor import _supports_disable_parallel_tool_calls
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import HumanMessage
 
@@ -84,5 +85,7 @@ class WorkerBudget(AgentMiddleware):
 
     def wrap_model_call(self, request: ModelRequest,
                         handler: Callable[[ModelRequest], ModelResponse]) -> ModelResponse:
+        if not _supports_disable_parallel_tool_calls(request.model):
+            return handler(request)  # e.g. ChatOllama: its client rejects the setting
         settings = {**request.model_settings, "parallel_tool_calls": False}
         return handler(request.override(model_settings=settings))
