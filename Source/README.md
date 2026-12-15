@@ -29,25 +29,17 @@ start their LLM calls at once. When Azure resources are configured (`R{n}_`),
 (resource, model) deployment. The Ray dashboard starts with the run, and its URL is
 printed at startup (port 8265, or the next free port).
 
-## Experiment runs
+## Search settings and outputs
 
-Use the schedules in the [experiment plan](../Plan/experiment_plan.md). Give every run a fresh
-output folder and its own search seed. Keep `--split_seed`, `--scoring_seed`, `--cv_folds`,
-and `--eval_cnt` fixed across the comparisons. Use `--objective_2 apwt` for the local GPU pool
-and `--objective_2 usd_cost` for the API pool.
+Give each run a fresh output folder. Set `--pop_size` to the number of teams in the
+initial population and `--gens` to the number of offspring generations. Use `--gens 0`
+for random search. A completed run evaluates `pop_size * (gens + 1)` distinct teams.
+Use `--seed` for the search, `--split_seed` for the data split, and `--scoring_seed`
+for development CV and XGBoost. Set `--objective_2` to `usd_cost` or `apwt`.
 
-| Experiment | Search | `--pop_size` | `--gens` | Distinct teams per completed run |
-|---|---|---:|---:|---:|
-| 1 | GENASYS | 10 | 3 | 40 |
-| 1 | GENASYS | 5 | 7 | 40 |
-| 1 | Random search | 40 | 0 | 40 |
-| 2 | GENASYS | 10 | 9 | 100 |
-
-Leave `--run_holdout` off for experiment runs. When enabled, it fits one holdout model per
-front team using that team's median-CV feature set. The separate study analysis reads
-`archive_fronts.csv`, `archive.json`, `data_split.json`, and `run_status.json` to score every
-usable attempt from the frozen front. The Statistician and standalone agent have the statistics
-tools. Their calls are recorded in the evaluation transcripts or run history.
+`archive.json` stores the evaluation records, `archive_fronts.csv` lists the development
+front ranks, and `run_status.json` records run settings and completion. Holdout scoring
+is off by default. Use `--run_holdout` to score each front team's median-CV feature set.
 
 ## Folders
 
