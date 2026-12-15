@@ -21,9 +21,9 @@ opens a copy of its own, made under the run folder's `worker_stores/`.
 save directory (`results/<task>/seed_<id>/rag_store`) and runs with `--seed <id>`. Its entry function is `main(args)`; `build_parser()` gives the arguments.
 
 Each generation's evaluations run in parallel on Ray. `--cores` is the number of worker
-processes and the most attempts in flight at once. A team's `--eval_cnt` evaluations are
-separate attempts, each its own Ray task. `--eval_cnt` is required and independent of
-`--cores`. Launches are at least `--stagger_seconds` apart (default 5) so teams do not all
+processes and the most attempts in flight at once. A team's `eval_cnt` evaluations are
+separate attempts, each its own Ray task. Set `eval_cnt` in `ea_config` independently of
+`--cores`. Launches are at least `stagger_seconds` apart, as set in `ea_config`, so teams do not all
 start their LLM calls at once. When Azure resources are configured (`R{n}_`),
 `ResourceAllocator` pins each attempt to one, so no two in-flight attempts share a
 (resource, model) deployment. The Ray dashboard starts with the run, and its URL is
@@ -34,8 +34,8 @@ printed at startup (port 8265, or the next free port).
 Give each run a fresh output folder. Set `--pop_size` to the number of teams in the
 initial population and `--gens` to the number of offspring generations. Use `--gens 0`
 for random search. A completed run evaluates `pop_size * (gens + 1)` distinct teams.
-Use `--seed` for the search, `--split_seed` for the data split, and `--scoring_seed`
-for development CV and XGBoost. Set `--objective_2` to `usd_cost` or `apwt`.
+Use `--seed` for the search. In `ea_config`, `split_seed` and `holdout_fraction` control the data
+split, `scoring_seed` controls development CV and XGBoost, and `objective_2` selects `usd_cost` or `apwt`.
 
 `archive.json` stores the evaluation records, `archive_fronts.csv` lists the development
 front ranks, and `run_status.json` records run settings and completion. Holdout scoring

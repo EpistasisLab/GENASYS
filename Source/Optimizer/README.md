@@ -34,9 +34,10 @@ search: one batch of random teams and no generations. The run prints this size f
   (`Reproduction.split_parents` cuts them per slot). A slot keeps that operator and those
   parents for all of its tries; each try redraws only the variation. A slot whose tries all
   repeat a configuration the run already has is drawn at random with the common sampler, up
-  to `--max_fallback_draws` (default `100 * P`), labelled `r` (`RANDOM_FALLBACK`). The slot's
+  to `max_fallback_draws` (`100 * P` when set to `None`), labelled `r` (`RANDOM_FALLBACK`). The slot's
   parents go unused then. A slot that no draw fills leaves the batch short and sets the run's
-  reason. `--max_variation_proposals` (10) is the number of tries per slot.
+  reason. `max_variation_proposals` is the number of tries per slot. The runner sets both
+  limits in `ea_config`.
 - **Evaluation.** The batch goes straight to `EA.evaluation`, whose assert is the uniqueness
   check.
 - **Survival.** A team with zero median performance counts once toward the expected count and is
@@ -56,7 +57,7 @@ search: one batch of random teams and no generations. The run prints this size f
 | Name | File | Use |
 |---|---|---|
 | `EA` | `runner.py` | Builds and runs it; `--check_models` calls `EA.check_models`. |
-| Objective names | `runner.py` | Choices for `--objective_2`. |
+| Objective names | `runner.py` | Set `objective_2` in `ea_config`. |
 | Objective names, labels, `format_objective_2` | `Reporting/` (all modules except `team_logs.py`, which takes only `PERFORMANCE_LABEL`) | Column names, axis labels, number formatting. |
 
 `objectives.py` imports nothing, so `Reporting/` and `runner.py` can use it without
