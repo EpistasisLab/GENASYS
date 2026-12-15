@@ -22,7 +22,6 @@ The startup checks are in ``preflight.py``.
 """
 
 import numpy as np
-import pandas as pd
 import ray
 from typeguard import typechecked
 import os
@@ -271,11 +270,9 @@ class EA:
         # a dev split too small for that fails now rather than at the first score.
         assert_enough_per_class(self.task.get_dataframe()[target_column].to_numpy(),
                                 cv_folds)
-        # Every catalog feature must be encodable from the cohort (dev and holdout), so a
-        # catalog built from other data fails now, not when a team commits a feature.
+        # Search validates the feature catalog on development rows only.
         self.catalog = load_catalog(catalog_path)
-        assert_catalog_matches(self.catalog, pd.concat([self.task.get_dataframe(),
-                                                        self.task.get_holdout_dataframe()]))
+        assert_catalog_matches(self.catalog, self.task.get_dataframe(), target_column)
         # Everything this run writes goes under {save_directory}/runs/{task_name}.
         self.run_dir = os.path.join(save_directory, "runs", task_name)
         # The run must start from nothing, in a folder no earlier run used. Checked before any
@@ -465,7 +462,7 @@ class EA:
         path = write_split_manifest(
             out_dir=self.run_dir, dev=dev, holdout=holdout,
             target_column=self.target_column, holdout_fraction=self.holdout_fraction,
-            seed=self.split_seed, csv_path=self.task.csv_path)
+            seed=self.split_seed, csv_path=self.task.csv_path, cv_folds=self.cv_folds)
         print(f"  split manifest      : {path}", flush=True)
         print(f"{'=' * 80}\n", flush=True)
 
@@ -550,7 +547,7 @@ class EA:
         # step 1: initialize the population. It saves the archive before the check
         # below, so a run whose initial teams all failed still keeps what it paid for.
         self.initialize_population()
-        assert self.population, (
+        assert self.gens == 0 or self.population, (
             "Every initial team failed; there is nothing to evolve. Check the evaluation "
             "logs before rerunning.")
 
@@ -683,6 +680,7 @@ class EA:
             "seed": self.seed,
             "scoring_seed": self.scoring_seed,
             "split_seed": self.split_seed,
+            "objective_2": self.objective_2,
             "pop_size": self.pop_size,
             "expected_evaluations": self.expected_evaluations,
             "gens": self.gens,
@@ -700,7 +698,11 @@ class EA:
         front. Not caught: the holdout and the offline scoring both read this file, so a run
         without it has nothing to score."""
         path = write_archive_fronts(self.run_dir)
-        front = front_zero_ids(read_archive_fronts(path), self.objective_2)
+        rows = read_archive_fronts(path)
+        assert len(rows) == self._n_distinct_evaluated() and all(
+            row.n_evaluations == self.eval_cnt for row in rows
+        ), "archive_fronts.csv does not contain every evaluated team and all its attempts"
+        front = front_zero_ids(rows, self.objective_2)
         print(f"  Saved archive fronts to {path}: front zero under {self.objective_2} has "
               f"{len(front)} teams.", flush=True)
 
@@ -735,11 +737,11 @@ class EA:
         # evaluate the initialized population. Every team is new: the archive is empty.
         full_population = self.population
         self.evaluation(full_population)
-        # The initial batch's row of the accounting: nothing was proposed, so only what was
-        # evaluated and how many of those failed is filled in.
+        # The initial batch tracks random redraws separately from offspring and fallback duplicates.
         append_offspring_accounting(self.accounting_path, -1, BatchStats(),
                                     evaluated=len(full_population),
-                                    failed=self._count_failed(full_population))
+                                    failed=self._count_failed(full_population),
+                                    initial_dups=attempts - len(full_population))
 
         # Only pipelines not failed are carried forward
         self.population = self.exclude_failed_teams(full_population)
@@ -1266,17 +1268,13 @@ class EA:
 
     @staticmethod
     def check_fresh_run_dir(run_dir: str) -> None:
-        """Fail unless the run folder has no archive.json yet.
-
-        Every run starts with an empty archive, so a folder that already holds one belongs to
-        an earlier run, and writing into it would mix two runs' records. The caller should give
-        each run its own ``--save_directory`` (the folder is
-        ``<save_directory>/runs/<task_name>``). The EA checks this before any model is set up.
-        """
-        archive_path = os.path.join(run_dir, ARCHIVE_JSON)
-        assert not os.path.exists(archive_path), (
-            f"{archive_path} already exists, so this folder belongs to an earlier run. Give each "
-            f"run its own --save_directory (e.g. one per seed).")
+        """Require an empty output folder, including after a run stopped before its first save."""
+        if not os.path.exists(run_dir):
+            return
+        existing = sorted(os.listdir(run_dir))
+        assert not existing, (
+            f"{os.path.join(run_dir, existing[0])} already exists. Give each run a fresh output "
+            "folder under --save_directory.")
 
     @staticmethod
     def _write_json(path: str, payload: Dict[str, Any]) -> None:
