@@ -1,0 +1,120 @@
+{
+  "_README": [
+    "Local Ollama model table: the 8-model pool, and the config of the mixed run.",
+    "submit_genasys.sbatch also builds each single-model run's config from the entries",
+    "here, so prices and settings are defined once.",
+    "",
+    "Every model listed under 'models' IS the gene pool (there is no in_gene_pool flag).",
+    "",
+    "param_space: only temperature evolves (0.0 to 1.0 in steps of 0.2). num_predict,",
+    "num_ctx and keep_alive are single-value knobs (fixed settings the EA never mutates;",
+    "reproduction skips them). Every other sampling setting (top_p, top_k, presence_penalty)",
+    "is left out on purpose, so each model runs with its own defaults from its model file,",
+    "the same defaults the baseline experiments use.",
+    "Each is a ChatOllama field, so check_param_names validates them at startup.",
+    "  num_predict 8192: thinking tokens share this budget; at 2048 a thinking model",
+    "    spent it all before emitting a tool call and the run scored 0.",
+    "  num_ctx 32768: the context window (prompt + completion).",
+    "  keep_alive -1: a model stays loaded once warm_servers.sh has put it on its GPU.",
+    "    Every request sends this and overrides the server's own setting, so a shorter",
+    "    value would unload an idle model and stall its next call on a reload.",
+    "",
+    "PRICING: a model's per-million rate IS its ACTIVE parameter count in billions,",
+    "input and output alike. Decode reads the active weights once per token, so cost",
+    "per token is close to linear in active parameters. Only the ratios matter to",
+    "NSGA-II. MoE models are priced by active, not total, parameters.",
+    "So objective_2 cost_usd is APWT / 1e6 (B-parameter x million tokens), as defined in",
+    "Experiment/updates.md section 6. cost_unit APWT makes the logs and plots show it as",
+    "APWT (the stored value x 1e6) instead of dollars; the stored values do not change.",
+    "",
+    "ENDPOINTS here are only for running this file directly. submit_genasys.sbatch",
+    "replaces every endpoint with a copy from servers.json."
+  ],
+  "pricing_source": "config",
+  "cost_unit": "APWT",
+  "default_max_retries": 5,
+  "request_timeout_s": 900,
+  "recursion_limit": 10000,
+  "_budget_comment": "model_call_limit is the run's budget, shared by every agent (Experiment/updates.md section 1); recursion_limit is only a backstop above it.",
+  "model_call_limit": 1000,
+  "_retry_comment": "ChatOllama has no retries of its own, so these are the only retry a dropped connection or a model-reload stall gets. The abort threshold is high so a transient hiccup does not kill a multi-day run.",
+  "team_retry_attempts": 3,
+  "team_retry_delay_secs": 30,
+  "abort_after_consecutive_infra_failures": 10,
+  "_time_limit_comment": "A team still running after 2 h is cut off and scores 0 as truncated (a finished 5-role team took ~28 min in the screen). Without it, a model that loops tool calls can hold a run at one team for days.",
+  "team_time_limit_s": 7200,
+  "models": {
+    "qwen3.5:9b": {
+      "_comment": "Dense 9B.",
+      "provider": "ollama",
+      "endpoint": "http://172.21.0.157:11436",
+      "input_per_million": 9.0,
+      "output_per_million": 9.0,
+      "param_space": {"temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                      "num_predict": [8192], "num_ctx": [32768], "keep_alive": [-1]}
+    },
+    "qwen3.8:27b": {
+      "_comment": "Dense 27B.",
+      "provider": "ollama",
+      "endpoint": "http://172.21.0.155:11435",
+      "input_per_million": 27.0,
+      "output_per_million": 27.0,
+      "param_space": {"temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                      "num_predict": [8192], "num_ctx": [32768], "keep_alive": [-1]}
+    },
+    "qwen3.6:35b": {
+      "_comment": "MoE, 35B total, ~3B active (api/show: 8 of 256 experts per token); priced at 3.",
+      "provider": "ollama",
+      "endpoint": "http://172.21.0.157:11434",
+      "input_per_million": 3.0,
+      "output_per_million": 3.0,
+      "param_space": {"temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                      "num_predict": [8192], "num_ctx": [32768], "keep_alive": [-1]}
+    },
+    "gemma4:12b": {
+      "_comment": "Dense 12B.",
+      "provider": "ollama",
+      "endpoint": "http://172.21.0.157:11435",
+      "input_per_million": 12.0,
+      "output_per_million": 12.0,
+      "param_space": {"temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                      "num_predict": [8192], "num_ctx": [32768], "keep_alive": [-1]}
+    },
+    "gemma4:26b": {
+      "_comment": "MoE, 26B total, ~4B active; priced at 4.",
+      "provider": "ollama",
+      "endpoint": "http://172.21.0.157:11435",
+      "input_per_million": 4.0,
+      "output_per_million": 4.0,
+      "param_space": {"temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                      "num_predict": [8192], "num_ctx": [32768], "keep_alive": [-1]}
+    },
+    "gemma4:31b": {
+      "_comment": "Dense 31B.",
+      "provider": "ollama",
+      "endpoint": "http://172.21.0.155:11435",
+      "input_per_million": 31.0,
+      "output_per_million": 31.0,
+      "param_space": {"temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                      "num_predict": [8192], "num_ctx": [32768], "keep_alive": [-1]}
+    },
+    "gpt-oss:20b": {
+      "_comment": "MoE, ~21B total, ~3.6B active; priced at 3.6.",
+      "provider": "ollama",
+      "endpoint": "http://172.21.0.157:11434",
+      "input_per_million": 3.6,
+      "output_per_million": 3.6,
+      "param_space": {"temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                      "num_predict": [8192], "num_ctx": [32768], "keep_alive": [-1]}
+    },
+    "llama3.1:8b": {
+      "_comment": "Dense 8B.",
+      "provider": "ollama",
+      "endpoint": "http://172.21.0.157:11436",
+      "input_per_million": 8.0,
+      "output_per_million": 8.0,
+      "param_space": {"temperature": [0.0, 0.2, 0.4, 0.6, 0.8, 1.0],
+                      "num_predict": [8192], "num_ctx": [32768], "keep_alive": [-1]}
+    }
+  }
+}

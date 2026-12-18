@@ -1,0 +1,62 @@
+{
+  "_README": [
+    "Where each model is served. Each port is its own Ollama server on its own GPU.",
+    "",
+    "Every model has one copy per GPU group, in group order: copy 0 is group 0, copy 1 is",
+    "group 1, and so on. submit_genasys.sbatch takes the copies of GROUP=n, so runs on",
+    "different groups never share a GPU. Run one job per group at a time.",
+    "",
+    "Layout (2026-12-18), 3 groups, one host per group:",
+    "  group 0: .157:11434 qwen3.6:35b llama3.1:8b | .157:11435 gemma4:31b qwen4 |",
+    "           .157:11436 qwen3.8:27b gemma4:12b  | .157:11437 gemma4:26b gpt-oss:20b",
+    "  group 1: the same on .158.",
+    "  group 2: the same on .156.",
+    "qwen4 takes qwen3.5:9b's place; .155 serves the qwen4 baselines.",
+    "",
+    "Each server must keep all of its models loaded: start it with",
+    "OLLAMA_MAX_LOADED_MODELS set to at least the number of models listed for it, plus",
+    "one for the embedder."
+  ],
+  "models": {
+    "qwen3.6:35b": [
+      "http://172.21.0.157:11434",
+      "http://172.21.0.158:11434",
+      "http://172.21.0.156:11434"
+    ],
+    "llama3.1:8b": [
+      "http://172.21.0.157:11434",
+      "http://172.21.0.158:11434",
+      "http://172.21.0.156:11434"
+    ],
+    "gemma4:31b": [
+      "http://172.21.0.157:11435",
+      "http://172.21.0.158:11435",
+      "http://172.21.0.156:11435"
+    ],
+    "qwen4": [
+      "http://172.21.0.157:11435",
+      "http://172.21.0.158:11435",
+      "http://172.21.0.156:11435"
+    ],
+    "qwen3.8:27b": [
+      "http://172.21.0.157:11436",
+      "http://172.21.0.158:11436",
+      "http://172.21.0.156:11436"
+    ],
+    "gemma4:12b": [
+      "http://172.21.0.157:11436",
+      "http://172.21.0.158:11436",
+      "http://172.21.0.156:11436"
+    ],
+    "gemma4:26b": [
+      "http://172.21.0.157:11437",
+      "http://172.21.0.158:11437",
+      "http://172.21.0.156:11437"
+    ],
+    "gpt-oss:20b": [
+      "http://172.21.0.157:11437",
+      "http://172.21.0.158:11437",
+      "http://172.21.0.156:11437"
+    ]
+  }
+}

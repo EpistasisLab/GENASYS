@@ -1,0 +1,28 @@
+{
+  "_README": [
+    "Where submit_baselines.sbatch serves each experiment from: the four Ollama servers on",
+    ".155 (one GPU each), split so the three experiments never share a GPU and run at once.",
+    "  full    qwen3.8:27b alone on :11434",
+    "  single  qwen3.8:27b alone on :11435",
+    "  random  the 8-model pool, two models per GPU, the same as group 2 in servers.json",
+    "          (changed 2026-12-05 from four models each on :11436 and :11437)",
+    "Each server must keep all of its models loaded: OLLAMA_MAX_LOADED_MODELS at least the",
+    "number listed for it, plus one for the embedder."
+  ],
+  "full": {
+    "qwen3.8:27b": "http://172.21.0.155:11434"
+  },
+  "single": {
+    "qwen3.8:27b": "http://172.21.0.155:11435"
+  },
+  "random": {
+    "qwen3.6:35b": "http://172.21.0.155:11434",
+    "llama3.1:8b": "http://172.21.0.155:11434",
+    "gemma4:31b": "http://172.21.0.155:11435",
+    "qwen3.5:9b": "http://172.21.0.155:11435",
+    "qwen3.8:27b": "http://172.21.0.155:11436",
+    "gemma4:12b": "http://172.21.0.155:11436",
+    "gemma4:26b": "http://172.21.0.155:11437",
+    "gpt-oss:20b": "http://172.21.0.155:11437"
+  }
+}
