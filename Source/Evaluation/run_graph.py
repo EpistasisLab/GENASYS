@@ -40,6 +40,7 @@ from ..Agents.state import initial_state
 from ..Knowledge.knowledge_graph import KGContractError
 from ..Knowledge.retriever import RetrieverContractError
 from ..Knowledge.semantic_matcher import MatcherContractError
+from ..Team_Builder.call_budget import TeamTimeLimit
 from ..Team_Builder.handoff import handoff_message, handoff_task
 from ..Team_Builder.tool_call_feedback import MalformedToolCalls
 from ..Team_Builder.topology import SUPERVISOR
@@ -67,13 +68,6 @@ _INFRA_ERROR_NAMES = frozenset({
 # team's result, so it is scored 0 rather than retried; counted as provider failures they
 # aborted gpt-oss:20b's run after 10 such teams in a row.
 _TEAM_ERROR_MESSAGES = ("error parsing tool call", "token repeat limit reached")
-
-
-class TeamTimeLimit(Exception):
-    """The run was still going after the config's ``team_time_limit_s``. Not a
-    ``TimeoutError`` on purpose: ``is_infrastructure_error`` matches that name, and a team
-    that never finishes is the team's result, not the provider failing, so it must not be
-    retried."""
 
 
 @dataclass(frozen=True)

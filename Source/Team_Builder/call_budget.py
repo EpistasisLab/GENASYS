@@ -20,7 +20,8 @@ the evaluator records it as truncated, an unscored run that is not retried.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict
+import time
+from typing import Any, Callable, Dict, Optional
 
 from langgraph_supervisor.supervisor import _supports_disable_parallel_tool_calls
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
@@ -36,20 +37,38 @@ class ModelCallLimit(Exception):
     retried."""
 
 
-class ModelCallBudget:
-    """How many model calls the run has made, out of ``limit``."""
+class TeamTimeLimit(Exception):
+    """The run was still going after the config's ``team_time_limit_s``. Not a
+    ``TimeoutError`` on purpose: ``is_infrastructure_error`` matches that name, and a team
+    that never finishes is the team's result, not the provider failing, so it must not be
+    retried."""
 
-    def __init__(self, limit: int) -> None:
+
+class ModelCallBudget:
+    """How many model calls the run has made, out of ``limit``, and its time limit.
+
+    The time limit is checked here, before every model call of every agent.
+    ``invoke_graph``'s own check stops reading the stream, but LangGraph then waits for a
+    worker still running, which went on calling its model unseen until the call budget
+    ran out: 6 to 60 h past a 2 h limit. Raising here ends that worker at its next call.
+    """
+
+    def __init__(self, limit: int, time_limit_s: Optional[float] = None) -> None:
         assert limit > 0, f"model_call_limit must be positive: {limit}"
         self.limit = limit
         self.used = 0
+        self.time_limit_s = time_limit_s
+        self.deadline = None if time_limit_s is None else time.monotonic() + time_limit_s
 
     def spend(self, agent: str) -> HumanMessage:
         """Count one model call by ``agent``; the message telling it the calls left.
 
-        Raises ``ModelCallLimit`` when every call has been used: the run stops before
-        the call is made.
+        Raises ``TeamTimeLimit`` once the time limit has passed, and ``ModelCallLimit``
+        when every call has been used: either way the run stops before the call is made.
         """
+        if self.deadline is not None and time.monotonic() > self.deadline:
+            raise TeamTimeLimit(f"still running after team_time_limit_s "
+                                f"({self.time_limit_s:g} s)")
         if self.used >= self.limit:
             raise ModelCallLimit(f"{agent} asked for a model call after the run had used "
                                  f"all {self.limit} (model_call_limit)")

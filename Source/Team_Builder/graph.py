@@ -131,6 +131,7 @@ class TeamGraphBuilder:
             self.task_subs["kg_schema_summary"] = kg_schema_summary(resources.kg.schema())
         # Model calls one run may make, across every agent (see call_budget.py).
         self.model_call_limit = model_config.model_call_limit
+        self.team_time_limit_s = model_config.team_time_limit_s
         self.build_model: ModelBuilder = build_model or (
             lambda blueprint: build_chat_model(blueprint, model_config, resource))
         silence_supervisor_remaining_steps_warning()
@@ -140,8 +141,9 @@ class TeamGraphBuilder:
         roster = team.get_roster()
         hub, workers = self.team_factories(roster)
         everyone: List[AgentFactory] = [hub, *workers]
-        # One count for the whole run, new for every graph so no attempt inherits it.
-        budget = ModelCallBudget(self.model_call_limit)
+        # One count and one clock for the whole run, new for every graph so no attempt
+        # inherits them. The graph is built just before it runs, so the clock starts with it.
+        budget = ModelCallBudget(self.model_call_limit, self.team_time_limit_s)
 
         compiled_workers = [
             create_agent(model=self.build_model(roster[w.role_name]),
