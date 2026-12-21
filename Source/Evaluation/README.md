@@ -6,7 +6,7 @@ Runs a team's graph, scores its features and prices the run.
 |---|---|
 | `evaluator.py` | `Evaluator.evaluate(team, team_id, eval_index)`: build → run → score → price → log, into the attempt's own `Eval_{i}` folder. Runs in a Ray worker, and retries provider failures there. Holds no state between calls. |
 | `evaluator.py` | `EvaluationRecorder` (driver side): `record(result)` appends the run's `team_evaluations.csv` row and counts evaluations lost to the provider in a row. Raises `ProviderAbort` once `abort_after_consecutive_infra_failures` is reached. |
-| `run_graph.py` | `invoke_graph` → `GraphRun` (state, error, worker `Handoff`s). `is_infrastructure_error`. Re-raises matcher/retriever/KG contract errors. |
+| `run_graph.py` | `invoke_graph` → `GraphRun` (state, error, worker `Handoff`s). `is_infrastructure_error`. Re-raises matcher/retriever/KG contract errors. Writes `live.log` (one line per step) as the run goes. |
 | `outcome.py` | `describe_outcome` → `RunOutcome` (`RunStatus`, `FeatureRecord`s). `feature_decisions`. |
 | `scoring.py` | `cross_validate` → `CVScore`; `score_holdout` → `HoldoutScore`; `assert_enough_per_class`; `FOLD_METRICS`. Development fold assignment and XGBoost both use `scoring_seed` from `ea_config`. |
 | `usage.py` | `aggregate_usage` (tokens per agent), `price_usage` → `RunCost`. `AgentCost.to_dict()` is each agent's entry in an evaluation's `agent_usage` in `archive.json`. |

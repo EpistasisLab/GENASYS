@@ -4,7 +4,8 @@ One evaluation of a team is:
 
 1. ``team.txt`` is written before anything runs, so the team is on disk even if the run
    later crashes.
-2. The team's graph runs from its kickoff message (``invoke_graph``). A run the model
+2. The team's graph runs from its kickoff message (``invoke_graph``), appending one line
+   per step to ``live.log`` as it goes (every attempt, in the same file). A run the model
    provider stopped (``RunStatus.PROVIDER``) says nothing about the team, so it is run
    again after ``team_retry_delay_secs``, up to ``team_retry_attempts`` more times. Each
    lost attempt keeps its own ``Provider_Failures/Attempt_{k}/run_history.log``.
@@ -108,7 +109,8 @@ class Evaluator:
             graph = self.build_graph(team)
             run = invoke_graph(graph.app, graph.kickoff_message,
                                recursion_limit=self.model_config.recursion_limit,
-                               time_limit_s=self.model_config.team_time_limit_s)
+                               time_limit_s=self.model_config.team_time_limit_s,
+                               live_log=os.path.join(out_dir, "live.log"))
             outcome = describe_outcome(run, graph.review_fields)
             if outcome.status is not RunStatus.PROVIDER or attempt == max_attempts:
                 break

@@ -25,6 +25,9 @@ the worker finishes.
 from the team failing. Both stop the graph, but only the first says nothing about the
 team: the evaluator retries those, and the EA aborts after too many in a row, so an
 expired key cannot read as "every team this generation was terrible".
+
+Every step is also appended to ``live.log`` as it happens, so a run can be followed with
+``tail -f`` before its ``run_history.log`` exists.
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ import traceback
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from ..Agents.state import initial_state
 from ..Knowledge.knowledge_graph import KGContractError
@@ -42,7 +45,7 @@ from ..Knowledge.retriever import RetrieverContractError
 from ..Knowledge.semantic_matcher import MatcherContractError
 from ..Team_Builder.call_budget import TeamTimeLimit
 from ..Team_Builder.handoff import handoff_message, handoff_task
-from ..Team_Builder.tool_call_feedback import MalformedToolCalls
+from ..Team_Builder.tool_call_feedback import MALFORMED_KEY, MalformedToolCalls
 from ..Team_Builder.topology import SUPERVISOR
 
 # HTTP statuses that are the provider's problem or a run-wide configuration problem:
@@ -167,8 +170,48 @@ def is_infrastructure_error(exc: BaseException) -> bool:
     return False
 
 
+def _live_line(started: float, step: int, namespace: Tuple[str, ...],
+               state: Dict[str, Any]) -> str:
+    """One ``live.log`` line: the step's newest message, who it is from and what it does."""
+    agent = namespace[0].split(":", 1)[0] if namespace else "team"
+    message = state["messages"][-1] if state.get("messages") else None
+    if isinstance(message, AIMessage) and message.tool_calls:
+        what = "-> " + ", ".join(call["name"] for call in message.tool_calls) \
+               + _call_stats(message)
+    elif isinstance(message, AIMessage):
+        what = f"text reply ({len(str(message.content))} chars)" + _call_stats(message)
+    elif isinstance(message, ToolMessage):
+        what = f"<- {message.name} ({len(str(message.content))} chars)"
+    elif isinstance(message, HumanMessage):
+        what = str(message.content).split(".", 1)[0]
+    else:
+        what = type(message).__name__
+    return (f"{time.strftime('%H:%M:%S')}  +{time.monotonic() - started:7.0f}s  "
+            f"step {step:5d}  {agent:<14} {what}\n")
+
+
+def _call_stats(message: AIMessage) -> str:
+    """A model reply's tokens and why it stopped (``done=length`` is a full context or
+    ``num_predict`` spent), plus any malformed tool calls retried before it."""
+    usage = message.usage_metadata or {}
+    meta = message.response_metadata or {}
+    reason = meta.get("done_reason") or meta.get("finish_reason") or meta.get("stop_reason")
+    stats = f"  in={usage.get('input_tokens', '?')} out={usage.get('output_tokens', '?')} " \
+            f"done={reason}"
+    if meta.get(MALFORMED_KEY):
+        stats += f" malformed_retries={len(meta[MALFORMED_KEY])}"
+    return stats
+
+
+def _append(path: Optional[str], line: str) -> None:
+    if path is not None:
+        with open(path, "a") as f:
+            f.write(line)
+
+
 def invoke_graph(app: Any, user_message: str, recursion_limit: int,
-                 time_limit_s: Optional[float] = None) -> GraphRun:
+                 time_limit_s: Optional[float] = None,
+                 live_log: Optional[str] = None) -> GraphRun:
     """Stream a compiled team graph from its kickoff message; return how it ended.
 
     Args:
@@ -181,14 +224,18 @@ def invoke_graph(app: Any, user_message: str, recursion_limit: int,
             None for no cap. Checked after every graph step, so one model call already
             in flight still finishes (``request_timeout_s`` bounds it). Running out ends
             the run as ``TeamTimeLimit``.
+        live_log: file that gets one line per graph step as it happens; None for none.
     """
     last_state: Dict[str, Any] = initial_state(user_message)
     # Each agent invocation's namespace -> (messages it was given, its latest messages).
     agents: Dict[Tuple[str, ...], Tuple[int, List[Any]]] = {}
     error: Optional[Exception] = None
     trace: Optional[str] = None
-    deadline = None if time_limit_s is None else time.monotonic() + time_limit_s
+    started = time.monotonic()
+    deadline = None if time_limit_s is None else started + time_limit_s
+    _append(live_log, f"{time.strftime('%H:%M:%S')}  run started\n")
     try:
+        step = 0
         for namespace, state in app.stream(last_state,
                                            config={"recursion_limit": recursion_limit},
                                            stream_mode="values", subgraphs=True):
@@ -197,6 +244,8 @@ def invoke_graph(app: Any, user_message: str, recursion_limit: int,
             else:
                 given = agents[namespace][0] if namespace in agents else len(state["messages"])
                 agents[namespace] = (given, list(state["messages"]))
+            step += 1
+            _append(live_log, _live_line(started, step, namespace, state))
             if deadline is not None and time.monotonic() > deadline:
                 raise TeamTimeLimit(f"still running after team_time_limit_s "
                                     f"({time_limit_s:g} s)")
@@ -204,6 +253,8 @@ def invoke_graph(app: Any, user_message: str, recursion_limit: int,
         raise
     except Exception as e:
         error, trace = e, traceback.format_exc()
+    _append(live_log, f"{time.strftime('%H:%M:%S')}  run ended: "
+                      f"{'ok' if error is None else type(error).__name__}\n")
 
     infrastructure_error = error is not None and is_infrastructure_error(error)
     if error is not None:
