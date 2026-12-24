@@ -24,6 +24,11 @@
 #   mkdir -p Logs
 #   sbatch submit_genasys.sbatch
 #
+# To leave a group out (e.g. its host is down), list the slots to use and match the
+# array's %N to their count. Group 0 out:
+#
+#   SLOT_IDS="2 3 4 5" sbatch --array=<indices>%4 submit_genasys.sbatch
+#
 # Runs go to Experiments/<NAME>/<arm>/seed<SEED>/ (NAME defaults to exp1).
 
 set -euo pipefail
@@ -63,7 +68,7 @@ SLOTS="Experiments/${NAME:-exp1}/slots"
 mkdir -p "$SLOTS"
 SLOT=""
 while [ -z "$SLOT" ]; do
-    for s in 0 1 2 3 4 5; do
+    for s in ${SLOT_IDS:-0 1 2 3 4 5}; do
         exec 9>"$SLOTS/slot$s.lock"
         if flock -n 9; then SLOT=$s; break; fi
         exec 9>&-
@@ -89,7 +94,9 @@ PY
 echo "task $i: $ARM  seed $SEED  pop ${POP_SIZES[$a]}  gens ${GENS[$a]}  slot $SLOT  group $GROUP  config $CONFIG  host $(hostname)"
 
 for url in $(python -c 'import json,sys; print(" ".join(sorted({e["endpoint"] for e in json.load(open(sys.argv[1]))["models"].values()})))' "$CONFIG"); do
-    curl -s -m 10 "$url/api/tags" > /dev/null || { echo "ERROR: $url unreachable" >&2; exit 1; }
+    # Python, not curl: curl on the nodes exits 43 against a reachable server.
+    python -c 'import sys, urllib.request as u; u.urlopen(sys.argv[1] + "/api/tags", timeout=10)' "$url" \
+        2>/dev/null || { echo "ERROR: $url unreachable" >&2; exit 1; }
     echo "  $url reachable"
 done
 
